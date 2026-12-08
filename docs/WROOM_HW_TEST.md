@@ -36,6 +36,10 @@ main/main.c
 
 ## 2. 引脚与依据
 
+> 下表是 **ORIG** 板型（2026-12-06 设计值）。当前这块“半边引脚画反”的板子使用
+> **REWORK** 映射，见 [2.1 板型差异](#21-板型差异orig--rework2026-12-08新增)。
+> 两套表都固定在 `main/board_pins.h`，用 Kconfig 切换，不会丢。
+
 | WROOM | 功能 | 方向/电平 | 依据 |
 |---|---|---|---|
 | GPIO2 | PAM8403 SHDN | 高=工作 | 原 `main/amp.h`，与新需求一致 |
@@ -65,7 +69,55 @@ main/main.c
 - `MUX_CON=0` → A（WROOM）；`MUX_CON=1` → B（S3）
 - `MUX_OE_N=0` → 输出使能；`MUX_OE_N=1` → 输出高阻
 - 第四路未用（输入接地、输出 NC），固件不涉及。
-- **WROOM 是 MUX 的唯一控制者**，S3 固件里没有任何操作 GPIO18/19 的代码。
+- **WROOM 是 MUX 的唯一控制者**，S3 固件里没有任何操作 MUX_CON/MUX_OE_N 的代码。
+
+### 2.1 板型差异：ORIG / REWORK（2026-12-08 新增）
+
+新板 WROOM 其中半边引脚画反，原 UART1/MUX/串口屏走线落到了别的 GPIO。为继续联调，
+新增板型开关（`main/board_pins.h`）：
+
+```
+idf.py menuconfig -> Smart Speaker board revision -> Board pin map
+  ( ) ORIG   —— 2026-12-06 设计值；改板重做后使用
+  (X) REWORK —— 当前画反板的临时救险值
+```
+
+**ORIG（2026-12-06 设计值）**
+
+| 功能 | 信号 | GPIO |
+|---|---|---|
+| UART1 → S3 | TX | GPIO13 |
+| UART1 ← S3 | RX | GPIO21 |
+| SN74LVC157A | MUX_CON | GPIO18 |
+| SN74LVC157A | MUX_OE_N | GPIO19 |
+| 串口屏 UART2 | TX | GPIO17 |
+| 串口屏 UART2 | RX | GPIO16 |
+| PAM8403 | SHDN | GPIO2 |
+| PAM8403 | MUTE | GPIO15 |
+| WROOM I2S | BCLK / LRCK / DATA | GPIO26 / GPIO27 / GPIO25 |
+| 音源按键 | KEY | GPIO32 |
+| 电池 | BAT_ADC | GPIO36 |
+
+**REWORK（本次临时救险值）**
+
+| 功能 | 信号 | GPIO | 变化 |
+|---|---|---|---|
+| UART1 → S3 | TX | GPIO13 | 不变（13 在未画反的另一半） |
+| UART1 ← S3 | RX | **GPIO4** | 原 21 → 4 |
+| SN74LVC157A | MUX_OE_N | **GPIO16** | 原 19 → 16 |
+| SN74LVC157A | MUX_CON | **GPIO17** | 原 18 → 17 |
+| 串口屏 UART2 | RX（← LCD TX） | **GPIO18** | 原 16 → 18 |
+| 串口屏 UART2 | TX（→ LCD RX） | **GPIO19** | 原 17 → 19 |
+| PAM8403 | SHDN | GPIO2 | 不变；**飞线**到功放模块 |
+| PAM8403 | MUTE | GPIO15 | 不变；**飞线**到功放模块 |
+| WROOM I2S | BCLK / LRCK / DATA | GPIO26 / GPIO27 / GPIO25 | 不变 |
+| 音源按键 | KEY | GPIO32 | 不变 |
+| 电池 | BAT_ADC | GPIO36 | 不变 |
+
+> REWORK **只改 IO**，状态机、协议、ADC 算法、音频格式都不变。
+> 功放不占用 RX0/TX0，UART0（GPIO1/GPIO3）继续做日志和下载口。
+> REWORK 下原版固件的串口屏引脚也会跟着 `uart.h` 变成 19/18；GPIO15 是 strapping 脚，
+> 上电默认上拉（MUTE=非静音），但 SHDN=GPIO2 上电为低（功放关断），不会出声。
 
 ---
 
@@ -304,14 +356,21 @@ $env:PATH='D:\Q\ESP32\tools_5.5.2\tools\idf-python\3.11.2;' + $env:PATH
 
 ```powershell
 idf.py menuconfig
+# Component config -> Smart Speaker board revision -> Board pin map
+#   (X) REWORK (temporary pinout for the pin-reversed PCB)   # 当前画反板
+#   ( ) ORIG   (2026-12-06 pinout, for the re-spun board)    # 改板重做后
 # Component config -> Smart Speaker hardware test
 #   [*] Build the new-PCB hardware test firmware (WROOM)
 ```
 
-方式二：直接改 `sdkconfig`，加一行 `CONFIG_WROOM_HW_TEST=y`，再 `idf.py build`。
+方式二：直接改 `sdkconfig`，加两行：
 
-本工作区当前已经打开该选项（`sdkconfig` 末尾 `CONFIG_WROOM_HW_TEST=y`），
-原始配置备份在 `sdkconfig.before_hw_test`。
+```
+CONFIG_BOARD_REV_REWORK=y
+CONFIG_WROOM_HW_TEST=y
+```
+
+本工作区当前已经打开这两个选项，原始配置备份在 `sdkconfig.before_hw_test`。
 
 ### 7.3 编译
 
@@ -336,6 +395,9 @@ idf.py menuconfig   # 取消勾选 Smart Speaker hardware test
 idf.py build
 idf.py -p COMx flash
 ```
+
+- **在这块画反板上**跑原版固件：`BOARD_REV` 保持 **REWORK**，只关 `WROOM_HW_TEST`；
+- **改板重做后**：`BOARD_REV` 切回 **ORIG**，并关 `WROOM_HW_TEST`。
 
 原版 `app_main` 与蓝牙/串口屏逻辑没有改动；测试模块在关闭开关后不参与链接。
 
@@ -528,6 +590,7 @@ W (11050) hwtest: 切换结果: 失败（失败清理等 STOPPED 超时（MUX �
 | 文件 | 作用 |
 |---|---|
 | `main/hw_test_config.h` | 新版 PCB 全部引脚、分压参数、协议超时、音频格式 |
+| `main/board_pins.h` | **ORIG / REWORK 两套板型引脚表**（Kconfig `Board pin map` 切换） |
 | `main/hw_test_app.c` / `.h` | 测试应用入口、按键、音源仲裁状态机、失败保护 |
 | `main/hw_test_events.h` | 统一事件定义（按键 / UART 协议行） |
 | `main/s3_link.c` / `.h` | UART1 非阻塞收发、协议解析、事件投递 |
@@ -542,7 +605,7 @@ W (11050) hwtest: 切换结果: 失败（失败清理等 STOPPED 超时（MUX �
 | 文件 | 改动 |
 |---|---|
 | `main/main.c` | 顶部加 `#if CONFIG_WROOM_HW_TEST` 预编译分支；原版 `app_main` 全文未改，放在 `#else` 内 |
-| `main/Kconfig.projbuild` | 新增 `Smart Speaker hardware test` 菜单与 `WROOM_HW_TEST` 选项（默认 n） |
+| `main/Kconfig.projbuild` | 新增 `Smart Speaker board revision`（ORIG/REWORK）与 `Smart Speaker hardware test`（`WROOM_HW_TEST`）两个菜单 |
 | `main/CMakeLists.txt` | 测试源文件与 `EMBED_FILES("assets/wroom_test.pcm")` 仅在开关打开时加入；`PRIV_REQUIRES` 增加 `esp_timer` |
 | `main/amp.c` / `.h` | 抽出 `amp_hw_init_muted()`，新增 `amp_init_quiet()`；`amp_init()` 行为不变 |
 | `main/adc.c` / `adc.h` | 由旧的 ADC2_CH6(GPIO14) 分段电量逻辑，改写为 ADC1_CH0(GPIO36) + 校准 + 分压换算 + 滤波 |

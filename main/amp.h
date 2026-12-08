@@ -10,16 +10,17 @@
 
 #include <stdbool.h>
 #include "driver/gpio.h"
+#include "board_pins.h"     /* 板型引脚表：ORIG / REWORK（见 main/board_pins.h） */
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /* =====================================================================
- * 引脚定义（可快速修改）
+ * 引脚定义（由板型决定，见 main/board_pins.h）
  * ===================================================================== */
-#define AMP_MUTE_GPIO           GPIO_NUM_15   /* MUTE：拉低静音，拉高取消静音 */
-#define AMP_SHDN_GPIO           GPIO_NUM_2    /* SHDN：拉高正常工作，拉低关断 */
+#define AMP_MUTE_GPIO           BOARD_AMP_MUTE_GPIO  /* MUTE：拉低静音，拉高取消静音 */
+#define AMP_SHDN_GPIO           BOARD_AMP_SHDN_GPIO  /* SHDN：拉高正常工作，拉低关断 */
 
 /* =====================================================================
  * 参数（可调）

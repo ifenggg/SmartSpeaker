@@ -15,12 +15,19 @@
  * 未核对项（新版 PCB 没有可读的原理图）：
  *   - GPIO32 按键：用户 2026-12-06 确认"IO 直连按键、按键接地、无任何电容电阻"，
  *     因此是**低有效**，且必须依赖 ESP32 内部上拉（本工程已使能）。
- *   - GPIO18/19 在旧工程 main/sd.c 里是 SD 卡 SPI（CLK=18、MISO=19）；
- *     用户确认新板没有 SD 卡，18/19 专用于 MUX。测试模式不编译/不初始化 sd.c。
+ *   - 旧工程 main/sd.c 把 18/19 当 SD 卡 SPI；用户确认新板没有 SD 卡。
+ *
+ * 板型（2026-12-08 新增）：
+ *   本文件不再写死 UART1 / MUX / 按键 / 电池 ADC 的 GPIO，而是统一取自
+ *   main/board_pins.h：
+ *     ORIG   = 2026-12-06 新版 PCB 设计值（改板重做后使用）
+ *     REWORK = 当前画反板的临时救险值（只换 IO，其它逻辑不变）
+ *   切换：idf.py menuconfig -> Smart Speaker board revision。
  */
 #pragma once
 
 #include "sdkconfig.h"
+#include "board_pins.h"
 
 #include "driver/gpio.h"
 #include "driver/uart.h"
@@ -34,7 +41,7 @@
  * 用户确认：GPIO32 —— 按键一端接 GPIO32，另一端接 GND，无外部上拉/电容。
  * 结论：低有效；必须开内部上拉，否则松开时电平浮空。
  * ===================================================================== */
-#define SRC_BUTTON_GPIO             GPIO_NUM_32
+#define SRC_BUTTON_GPIO             BOARD_KEY_GPIO   /* ORIG/REWORK 均为 GPIO32 */
 #define SRC_BUTTON_ACTIVE_LEVEL     0       /* 按下 = 低 */
 #define SRC_BUTTON_PULL_UP          1       /* 无外部上拉，必须用内部上拉 */
 #define SRC_BUTTON_DEBOUNCE_MS      30
@@ -50,8 +57,8 @@
  *   MUX_OE_N  HIGH = 输出高阻（禁用）
  * 切换顺序永远是：先禁用 MUX → 再改 CON → 再确认信号源 → 最后使能。
  * ===================================================================== */
-#define MUX_CON_GPIO                GPIO_NUM_18
-#define MUX_OE_N_GPIO               GPIO_NUM_19
+#define MUX_CON_GPIO                BOARD_MUX_CON_GPIO
+#define MUX_OE_N_GPIO               BOARD_MUX_OE_N_GPIO
 
 #define MUX_CON_WROOM               0       /* A 通道 */
 #define MUX_CON_S3                  1       /* B 通道 */
@@ -61,13 +68,14 @@
 /* =====================================================================
  * 3. WROOM <-> S3 UART1 文本协议
  * ---------------------------------------------------------------------
- * WROOM GPIO13 (U1TXD) -> S3 GPIO10 (U1RXD)
- * WROOM GPIO21 (U1RXD) <- S3 GPIO9  (U1TXD)
- * 115200 8N1，'\n' 结尾；UART0 仍是 WROOM 的日志口，UART2 是串口屏，互不占用。
+ * ORIG   : WROOM GPIO13 (TX) -> S3 GPIO10；WROOM GPIO21 (RX) <- S3 GPIO9
+ * REWORK : WROOM GPIO13 (TX) -> S3 GPIO10；WROOM GPIO4  (RX) <- S3 GPIO9
+ * 115200 8N1，'\n' 结尾；UART0 仍是 WROOM 的日志口，UART2 是串口屏，
+ * 互不占用（REWORK 板功放用飞线，不再占用 RX0/TX0）。
  * ===================================================================== */
 #define S3_LINK_UART                UART_NUM_1
-#define S3_LINK_TX_GPIO             GPIO_NUM_13
-#define S3_LINK_RX_GPIO             GPIO_NUM_21
+#define S3_LINK_TX_GPIO             BOARD_UART1_TX_GPIO
+#define S3_LINK_RX_GPIO             BOARD_UART1_RX_GPIO
 #define S3_LINK_BAUD                115200
 #define S3_LINK_RX_BUF              2048
 #define S3_LINK_TX_BUF              2048
@@ -96,7 +104,7 @@
  * ===================================================================== */
 #define BAT_ADC_UNIT                ADC_UNIT_1
 #define BAT_ADC_CHANNEL             ADC_CHANNEL_0   /* ADC1_CH0 = GPIO36 */
-#define BAT_ADC_GPIO                GPIO_NUM_36     /* 仅输入引脚，无内部上下拉 */
+#define BAT_ADC_GPIO                BOARD_BAT_ADC_GPIO   /* ORIG/REWORK 均为 GPIO36，仅输入 */
 #define BAT_ADC_ATTEN               ADC_ATTEN_DB_12
 #define BAT_ADC_BITWIDTH            ADC_BITWIDTH_DEFAULT   /* 12 bit */
 

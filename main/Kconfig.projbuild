@@ -50,6 +50,28 @@ menu "A2DP Example Configuration"
 
 endmenu
 
+menu "Smart Speaker board revision"
+
+    choice BOARD_REV
+        prompt "Board pin map"
+        default BOARD_REV_ORIG
+        help
+            选择 WROOM 的引脚表。只改变 UART1 / MUX / 串口屏 / 功放 / 按键 / ADC
+            的 GPIO 映射，不改变任何业务逻辑（见 main/board_pins.h）。
+
+            ORIG   : 2026-12-06 新版 PCB 设计值，改板重做后使用。
+            REWORK : 当前 WROOM 半边引脚画反的板子，临时救险值：
+                     UART1 RX=GPIO4、MUX_CON=17 / MUX_OE_N=16、
+                     串口屏 TX=19 / RX=18、功放仍用 GPIO2/GPIO15（飞线）。
+
+        config BOARD_REV_ORIG
+            bool "ORIG (2026-12-06 pinout, for the re-spun board)"
+        config BOARD_REV_REWORK
+            bool "REWORK (temporary pinout for the pin-reversed PCB)"
+    endchoice
+
+endmenu
+
 menu "Smart Speaker hardware test"
 
     config WROOM_HW_TEST

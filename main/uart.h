@@ -2,7 +2,10 @@
  * @file uart.h
  * @brief 串口屏（陶晶驰 TJC / USART HMI）UART 链路层
  *
- * 硬件：UART2  TX=GPIO17 → 屏幕 RX ；RX=GPIO16 ← 屏幕 TX ，115200 8N1
+ * 硬件：UART2  TX/RX 由板型决定（main/board_pins.h）：
+ *         ORIG   : TX=GPIO17 → 屏幕 RX ；RX=GPIO16 ← 屏幕 TX
+ *         REWORK : TX=GPIO19 → 屏幕 RX ；RX=GPIO18 ← 屏幕 TX
+ *       115200 8N1
  *
  * =====================================================================
  * 一、发往串口屏的指令（uart_send / uart_send_text）
@@ -48,6 +51,7 @@
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include "board_pins.h"     /* 板型引脚表：ORIG / REWORK */
 
 #ifdef __cplusplus
 extern "C" {
@@ -61,8 +65,8 @@ extern "C" {
  *   TX = ESP32 → 屏幕 RX
  *   RX = ESP32 ← 屏幕 TX：空闲为高、起始位为下降沿，
  *        整机 light sleep 时正是靠这个低电平唤醒（见 power.h/power.c） */
-#define UART_SCREEN_TXD_GPIO   GPIO_NUM_17
-#define UART_SCREEN_RXD_GPIO   GPIO_NUM_16
+#define UART_SCREEN_TXD_GPIO   BOARD_LCD_UART_TX_GPIO
+#define UART_SCREEN_RXD_GPIO   BOARD_LCD_UART_RX_GPIO
 
 /* 无帧尾（prints 风格）时的断帧空闲阈值（ms）：
  * 连续 UI_RX_IDLE_MS 没有新字节，才把已累计的可打印内容当成一条完整命令。 */
