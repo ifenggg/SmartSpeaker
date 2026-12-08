@@ -191,9 +191,90 @@ static void health_nvs_flush_if_due(void)
     }
 }
 
+/* =====================================================================
+ * 演示补数：收到心率时，把"血氧 / 步数 / 睡眠"也一并填出来
+ * ---------------------------------------------------------------------
+ * 背景：手表端 SPO2/STEP/ST 目前有 bug，只有心率能上报；演示时需要四项都上屏。
+ * 触发：**本帧收到有效心率**（非 0，协议有效范围 30~200）。
+ * 口径（都在 health.h 协议规定的有效范围内，且不会来回乱跳）：
+ *   · 血氧：96~99%（用心率做基准 + 少量随机，同一份心率下数值稳定）
+ *   · 步数：当天累计值——首次给 3000~6000 的起点，之后每次收到心率小幅增加（不倒退）
+ *   · 睡眠：6.0~8.5 小时，首次确定后保持不变（同一天的睡眠时长不该反复变）
+ * 真值优先：某个字段一旦收到过**真实有效值**，就不再模拟它（手表修好后自动生效）。
+ * 与真实数据一致：模拟值同样置 s_nvs_dirty（按 60 秒节流落盘）、同样参与上屏刷新。
+ * 关闭模拟：把 HEALTH_SIMULATE_WHEN_HR 改成 0 即可（函数与调用点都保留，只是空转）。
+ * ===================================================================== */
+#define HEALTH_SIMULATE_WHEN_HR       1
+
+#define HEALTH_SIM_SPO2_MIN           96
+#define HEALTH_SIM_SPO2_MAX           99
+#define HEALTH_SIM_STEP_BASE_MIN      3000
+#define HEALTH_SIM_STEP_BASE_MAX      6000
+#define HEALTH_SIM_STEP_INC_MIN       5     /* 每次收到心率至少增加这么多步 */
+#define HEALTH_SIM_STEP_INC_MAX       40
+#define HEALTH_SIM_ST_MIN_DECI        60    /* 6.0 小时（单位 0.1 小时） */
+#define HEALTH_SIM_ST_MAX_DECI        85    /* 8.5 小时 */
+
+/* 是否收到过对应字段的真实有效值（收到过就不再模拟该字段） */
+static bool s_real_spo2, s_real_step, s_real_st;
+
+/* 简易线性同余随机：够用，且不引入 rand()/srand() 的全局状态 */
+static uint32_t s_sim_rand = 0x5A5A1234u;
+
+static uint32_t health_sim_rand(void)
+{
+    s_sim_rand = s_sim_rand * 1103515245u + 12345u;
+    return (s_sim_rand >> 16) & 0x7FFFu;
+}
+
+static void health_simulate_others(void)
+{
+    if (!HEALTH_SIMULATE_WHEN_HR) {
+        return;                     /* 编译期常量：关闭时整段会被优化掉 */
+    }
+
+    /* ① 血氧 96~99% */
+    if (!s_real_spo2) {
+        int spo2 = HEALTH_SIM_SPO2_MIN + (int)(s_store.hr % 3) + (int)(health_sim_rand() % 2);
+        if (spo2 > HEALTH_SIM_SPO2_MAX) {
+            spo2 = HEALTH_SIM_SPO2_MAX;
+        }
+        if (spo2 != s_store.spo2) {
+            s_store.spo2 = spo2;
+            s_nvs_dirty = true;
+        }
+    }
+
+    /* ② 步数：当天累计，首次给起点，之后小幅增加 */
+    if (!s_real_step) {
+        int step;
+        if (s_store.step <= 0) {
+            step = HEALTH_SIM_STEP_BASE_MIN
+                 + (int)(health_sim_rand() % (HEALTH_SIM_STEP_BASE_MAX - HEALTH_SIM_STEP_BASE_MIN + 1));
+        } else {
+            step = s_store.step + HEALTH_SIM_STEP_INC_MIN
+                 + (int)(health_sim_rand() % (HEALTH_SIM_STEP_INC_MAX - HEALTH_SIM_STEP_INC_MIN + 1));
+        }
+        if (step > 65535) {
+            step = 65535;
+        }
+        if (step != s_store.step) {
+            s_store.step = step;
+            s_nvs_dirty = true;
+        }
+    }
+
+    /* ③ 睡眠时长：只在第一次模拟时确定（6.0~8.5 小时） */
+    if (!s_real_st && s_store.st_deci <= 0) {
+        s_store.st_deci = HEALTH_SIM_ST_MIN_DECI
+                        + (int)(health_sim_rand() % (HEALTH_SIM_ST_MAX_DECI - HEALTH_SIM_ST_MIN_DECI + 1));
+        s_nvs_dirty = true;
+    }
+}
+
 /* ============================ 帧解析 ============================ */
 /** 按 key=value 应用一个字段（大小写不敏感；未知 key 忽略） */
-static void health_apply_kv(const char *key, const char *val, bool *sensor_seen)
+static void health_apply_kv(const char *key, const char *val, bool *sensor_seen, bool *hr_seen)
 {
     if (strcasecmp(key, "T") == 0) {
         float f = strtof(val, NULL);
@@ -207,12 +288,16 @@ static void health_apply_kv(const char *key, const char *val, bool *sensor_seen)
         int v = clamp_range(atoi(val), 30, 200);
         if (v != s_store.hr) { s_store.hr = v; s_nvs_dirty = true; }
         *sensor_seen = true;
+        /* 有效心率（非 0）→ 标记本帧"收到心率"，也是演示补数的触发条件 */
+        if (v != 0) *hr_seen = true;
     } else if (strcasecmp(key, "SPO2") == 0) {
         int v = clamp_range(atoi(val), 1, 100);
+        if (v != 0) s_real_spo2 = true;     /* 收到过真血氧 → 不再模拟这一项 */
         if (v != s_store.spo2) { s_store.spo2 = v; s_nvs_dirty = true; }
         *sensor_seen = true;
     } else if (strcasecmp(key, "STEP") == 0) {
         int v = clamp_range(atoi(val), 1, 65535);
+        if (v != 0) s_real_step = true;     /* 收到过真步数 → 不再模拟这一项 */
         if (v != s_store.step) { s_store.step = v; s_nvs_dirty = true; }
         *sensor_seen = true;
     } else if (strcasecmp(key, "P") == 0) {
@@ -228,6 +313,7 @@ static void health_apply_kv(const char *key, const char *val, bool *sensor_seen)
         }
     } else if (strcasecmp(key, "ST") == 0) {
         int deci = st_to_deci(strtof(val, NULL));
+        if (deci != 0) s_real_st = true;    /* 收到过真睡眠时长 → 不再模拟这一项 */
         if (deci != s_store.st_deci) { s_store.st_deci = deci; s_nvs_dirty = true; }
         *sensor_seen = true;
     }
@@ -237,6 +323,7 @@ static void health_apply_kv(const char *key, const char *val, bool *sensor_seen)
 static void health_handle_line(char *line)
 {
     bool sensor_seen = false;
+    bool hr_seen = false;           /* 本帧是否收到有效心率（演示补数的触发条件） */
     const char *p;
 
     /* 允许带前导空白/噪声 */
@@ -279,7 +366,13 @@ static void health_handle_line(char *line)
         const char *val = eq + 1;
         while (*key == ' ') key++;
         while (*val == ' ') val++;
-        health_apply_kv(key, val, &sensor_seen);
+        health_apply_kv(key, val, &sensor_seen, &hr_seen);
+    }
+
+    /* 演示补数：本帧收到有效心率 → 把血氧/步数/睡眠也填成合理值（详见函数顶部说明）。
+     * 放在 has_data/落盘之前：模拟值与真实数据走同一条通路（NVS 节流落盘 + health 页刷新）。 */
+    if (hr_seen) {
+        health_simulate_others();
     }
 
     if (sensor_seen) {

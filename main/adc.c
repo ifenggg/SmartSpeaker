@@ -1,171 +1,262 @@
-#include <adc.h>
-#include "amp.h"
-#include "ui.h"     /* 电量推送接口（本阶段已停用：串口屏电量固定 60，见下方 adc_task 注释） */
+/**
+ * @file adc.c
+ * @brief 3S 电池电压采样：ADC1_CH0(GPIO36) -> 校准 mV -> 分压还原 -> 电压/估算百分比。
+ *
+ * 方法（ESP-IDF v5.5.2 的 ADC oneshot + calibration API）：
+ *   1. adc_oneshot_new_unit / adc_oneshot_config_channel：12 dB 衰减；
+ *   2. adc_cali_create_scheme_line_fitting：ESP32 只支持 line fitting（eFuse 两点校准），
+ *      没有 curve fitting（那是 S2/S3/C3 才有的方案）；eFuse 未烧录时退回近似换算并告警；
+ *   3. 每次测量连续读 32 个原始值，排序取中值（抗单次毛刺），再进 8 点滑动平均；
+ *   4. adc_cali_raw_to_voltage 得到 ADC 引脚电压（分压节点），
+ *      battery_mv = node_mv × (150k+33k)/33k；
+ *   5. 百分比只是 9.0 V~12.6 V 的线性估算，日志里明确写"未按电池曲线标定"。
+ *
+ * 注意：GPIO36 是 ESP32 的只输入引脚（SENSOR_VP），没有内部上下拉，接 ADC 没问题。
+ */
+#include "adc.h"
 
-const static char *adc_TAG = "adc";
+#include <stdlib.h>
+#include <string.h>
 
-/*---------------------------------------------------------------
-        ADC 宏
----------------------------------------------------------------*/
-#define EXAMPLE_ADC2_CHAN0          ADC_CHANNEL_5   //Pin12
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
 
-#define EXAMPLE_ADC2_CHAN1          ADC_CHANNEL_6   //Pin14
+#include "esp_err.h"
+#include "esp_log.h"
 
-//衰减模式（最大衰减，即最大测量范围）
-#define EXAMPLE_ADC_ATTEN           ADC_ATTEN_DB_12 
+#include "esp_adc/adc_oneshot.h"
+#include "esp_adc/adc_cali.h"
+#include "esp_adc/adc_cali_scheme.h"
 
-static int adc_raw[2][10];
-static int voltage[2][10];
-static bool example_adc_calibration_init(adc_unit_t unit, adc_channel_t channel, adc_atten_t atten, adc_cali_handle_t *out_handle);
-static void example_adc_calibration_deinit(adc_cali_handle_t handle);
+#include "hw_test_config.h"
 
-QueueHandle_t adc_queue = NULL;     //adc队列句柄
-static void adc_task(void* arg);    //任务函数声明
-uint8_t battery;
+static const char *TAG = "battery";
 
-//-------------ADC1 Init---------------//
-adc_oneshot_unit_handle_t adc_handle;
-adc_oneshot_unit_init_cfg_t init_config = {
-    .unit_id = ADC_UNIT_2,
-};
-//-------------ADC1 Config---------------//
-adc_oneshot_chan_cfg_t config = {
-    .bitwidth = ADC_BITWIDTH_DEFAULT,
-    .atten = EXAMPLE_ADC_ATTEN,
-};
-//-------------ADC1 校准 Init---------------//
-adc_cali_handle_t adc_cali_chan1_handle = NULL;
+static adc_oneshot_unit_handle_t s_adc = NULL;
+static adc_cali_handle_t         s_cali = NULL;
+static bool                      s_calibrated = false;
 
-bool do_calibration_chan0;
-bool do_calibration_chan1;
-void adc_init(void)
+static SemaphoreHandle_t         s_lock = NULL;
+static battery_sample_t          s_latest;
+static bool                      s_have_latest = false;
+
+static float s_filter_buf[BAT_ADC_FILTER_WINDOW];
+static int   s_filter_count = 0;
+static int   s_filter_pos = 0;
+
+/* -------------------------------------------------------------------------
+ * 校准
+ * ---------------------------------------------------------------------- */
+static bool battery_calibration_init(void)
 {
-    ESP_ERROR_CHECK(adc_oneshot_new_unit(&init_config, &adc_handle));
-
-    ESP_ERROR_CHECK(adc_oneshot_config_channel(adc_handle, EXAMPLE_ADC2_CHAN1, &config));
-
-    do_calibration_chan1 = example_adc_calibration_init(ADC_UNIT_2, EXAMPLE_ADC2_CHAN1, EXAMPLE_ADC_ATTEN, &adc_cali_chan1_handle);
-
-    adc_queue = xQueueCreate(1, sizeof(uint8_t));    //创建gpio队列
-
-    xTaskCreate(adc_task, "adc_task", 4096, NULL, tskIDLE_PRIORITY+1, NULL);      //创建adc任务  (优先级设为仅比空闲任务大1,即最低)
-    //        入口函数 函数名称(终端可看) 栈深 参数      优先级        句柄
-
+#if ADC_CALI_SCHEME_LINE_FITTING_SUPPORTED
+    adc_cali_line_fitting_config_t cfg = {
+        .unit_id = BAT_ADC_UNIT,
+        .atten = BAT_ADC_ATTEN,
+        .bitwidth = BAT_ADC_BITWIDTH,
+#if CONFIG_IDF_TARGET_ESP32
+        /* 仅 ESP32 有此字段：eFuse 里没有 VREF/两点校准值时，驱动用这个默认基准。
+         * 1100 mV 是 ESP32 数据手册的典型 Vref；若校准失败仍会走下面的近似换算。 */
+        .default_vref = 1100,
+#endif
+    };
+    esp_err_t err = adc_cali_create_scheme_line_fitting(&cfg, &s_cali);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "ADC 校准方案: line fitting（eFuse 两点校准）");
+        return true;
+    }
+    ESP_LOGW(TAG, "line fitting 校准不可用 (0x%x)，改用 3.1 V 满量程近似换算", err);
+#else
+    ESP_LOGW(TAG, "当前芯片不支持 line fitting 校准，改用近似换算");
+#endif
+    s_cali = NULL;
+    return false;
 }
 
-//adc任务函数
-static void adc_task(void* arg)
+static int raw_to_mv(int raw)
 {
-    //TaskStatus_t task_status;  // 保存任务状态的结构体
-    bool first_round = true;    // 开机首轮：先快速测一次电量，让屏幕右上角尽快有数
-
-    while (1) {
-        /* 开机 3 秒后先测一次，之后每分钟测一次 */
-        vTaskDelay(pdMS_TO_TICKS(first_round ? 3000 : 60000));
-        first_round = false;
-
-        // ESP_ERROR_CHECK(adc_oneshot_read(adc_handle, EXAMPLE_ADC2_CHAN0, &adc_raw[0][0]));
-        // ESP_LOGI(adc_TAG, "ADC%d 通道[%d]原始数据: %d", ADC_UNIT_1 + 1, EXAMPLE_ADC2_CHAN0, adc_raw[0][0]);
-        // if (do_calibration_chan0) {
-        //     ESP_ERROR_CHECK(adc_cali_raw_to_voltage(adc_cali_chan0_handle, adc_raw[0][0], &voltage[0][0]));
-        //     ESP_LOGI(adc_TAG, "ADC%d 通道[%d]校准电压: %d mV", ADC_UNIT_1 + 1, EXAMPLE_ADC2_CHAN0, voltage[0][0]);
-        // }
-        // vTaskDelay(pdMS_TO_TICKS(1000));
-
-        ESP_ERROR_CHECK(adc_oneshot_read(adc_handle, EXAMPLE_ADC2_CHAN1, &adc_raw[0][1]));
-        ESP_LOGI(adc_TAG, "ADC%d 通道[%d]原始数据: %d", ADC_UNIT_2 + 1, EXAMPLE_ADC2_CHAN1, adc_raw[0][1]);
-        if (do_calibration_chan1) {
-            ESP_ERROR_CHECK(adc_cali_raw_to_voltage(adc_cali_chan1_handle, adc_raw[0][1], &voltage[0][1]));
-            ESP_LOGI(adc_TAG, "ADC%d 通道[%d]校准电压: %d mV", ADC_UNIT_2 + 1, EXAMPLE_ADC2_CHAN1, voltage[0][1]);
+    if (s_calibrated && s_cali != NULL) {
+        int mv = 0;
+        if (adc_cali_raw_to_voltage(s_cali, raw, &mv) == ESP_OK) {
+            return mv;
         }
-        if(voltage[0][1]>=3200)
-            battery = 100;
-        else if(voltage[0][1]>=3000)
-            battery = 90;
-        else if(voltage[0][1]>=2800)
-            battery = 80;
-        else if(voltage[0][1]>=2600)
-            battery = 70;
-        else if(voltage[0][1]>=2400)
-            battery = 60;
-        else if(voltage[0][1]>=2200)
-            battery = 50;
-        else if(voltage[0][1]>=2000)
-            battery = 40;
-        else if(voltage[0][1]>=1800)
-            battery = 30;
-        else if(voltage[0][1]>=1600)
-            battery = 20;
-        else
-            battery = 0;
-        ESP_LOGI("adc", "电量%d",battery);
-        /* 【本阶段停用】按要求：不能初始化 ADC、也不能调用 ADC 电量采集。
-         * 串口屏显示的电量固定为 60（见 main/ui.c 的 s_battery 初值），
-         * 因此这里不再把 ADC 结果推给屏幕。
-         * 硬件确认（电池分压接到 GPIO14 / ADC2_CH6）后，恢复下面这一行即可。 */
-        // ui_set_battery(battery);
-        // 低电量联动功放：低于阈值关断，恢复后开启
-        if (battery <= AMP_LOW_BATT_OFF) {
-            amp_set_low_batt_off(true);
-        } else if (battery >= AMP_LOW_BATT_RECOVER) {
-            amp_set_low_batt_off(false);
-        }
-        vTaskDelay(pdMS_TO_TICKS(1000));
-        // vTaskGetInfo(
-        //     NULL,               // 传入NULL表示查询“当前任务”
-        //     &task_status,       // 保存结果的结构体
-        //     pdTRUE,             // pdTRUE表示需要获取栈信息
-        //     eInvalid            // 不需要任务状态码
-        // );
-        // ESP_LOGI("stack_info", "剩余栈空间最小值（高水位线）: %lu 字", task_status.usStackHighWaterMark);
     }
-
-    //Tear Down
-    ESP_ERROR_CHECK(adc_oneshot_del_unit(adc_handle));
-    if (do_calibration_chan1) {
-        example_adc_calibration_deinit(adc_cali_chan1_handle);
-    }
+    /* 近似：12 dB 衰减满量程约 3100 mV / 4095 LSB。
+     * 该值只用于"校准不可用"时的兜底，误差可能 ±100 mV 以上。 */
+    return (int)((int64_t)raw * 3100 / 4095);
 }
 
-/*---------------------------------------------------------------
-        ADC 校准
----------------------------------------------------------------*/
-static bool example_adc_calibration_init(adc_unit_t unit, adc_channel_t channel, adc_atten_t atten, adc_cali_handle_t *out_handle)
+/* -------------------------------------------------------------------------
+ * 采样
+ * ---------------------------------------------------------------------- */
+static int cmp_int(const void *a, const void *b)
 {
-    adc_cali_handle_t handle = NULL;
-    esp_err_t ret = ESP_FAIL;
-    bool calibrated = false;
+    int va = *(const int *)a;
+    int vb = *(const int *)b;
+    return (va > vb) - (va < vb);
+}
 
-    //线性拟合
-    if (!calibrated) {
-        ESP_LOGI(adc_TAG, "calibration scheme version is %s", "Line Fitting");
-        adc_cali_line_fitting_config_t cali_config = {
-            .unit_id = unit,
-            .atten = atten,
-            .bitwidth = ADC_BITWIDTH_DEFAULT,
-        };
-        ret = adc_cali_create_scheme_line_fitting(&cali_config, &handle);
-        if (ret == ESP_OK) {
-            calibrated = true;
+static esp_err_t read_raw_block(int *raw_min, int *raw_max, int *raw_median)
+{
+    int buf[BAT_ADC_MEDIAN_SAMPLES];
+
+    for (int i = 0; i < BAT_ADC_MEDIAN_SAMPLES; i++) {
+        esp_err_t err = adc_oneshot_read(s_adc, BAT_ADC_CHANNEL, &buf[i]);
+        if (err != ESP_OK) {
+            return err;
         }
     }
 
-    //错误处理
-    *out_handle = handle;
-    if (ret == ESP_OK) {
-        ESP_LOGI(adc_TAG, "Calibration Success");
-    } else if (ret == ESP_ERR_NOT_SUPPORTED || !calibrated) {
-        ESP_LOGW(adc_TAG, "eFuse not burnt, skip software calibration");
-    } else {
-        ESP_LOGE(adc_TAG, "Invalid arg or no memory");
+    int mn = buf[0];
+    int mx = buf[0];
+    for (int i = 1; i < BAT_ADC_MEDIAN_SAMPLES; i++) {
+        if (buf[i] < mn) mn = buf[i];
+        if (buf[i] > mx) mx = buf[i];
     }
 
-    return calibrated;
+    qsort(buf, BAT_ADC_MEDIAN_SAMPLES, sizeof(buf[0]), cmp_int);
+    /* 偶数个样本取中间两个的平均，避免固定偏向一侧 */
+    int median = (buf[BAT_ADC_MEDIAN_SAMPLES / 2 - 1] + buf[BAT_ADC_MEDIAN_SAMPLES / 2] + 1) / 2;
+
+    *raw_min = mn;
+    *raw_max = mx;
+    *raw_median = median;
+    return ESP_OK;
 }
 
-//校准反初始化
-static void example_adc_calibration_deinit(adc_cali_handle_t handle)
+static float filter_push(float value)
 {
-    ESP_LOGI(adc_TAG, "deregister %s calibration scheme", "Line Fitting");
-    ESP_ERROR_CHECK(adc_cali_delete_scheme_line_fitting(handle));
+    s_filter_buf[s_filter_pos] = value;
+    s_filter_pos = (s_filter_pos + 1) % BAT_ADC_FILTER_WINDOW;
+    if (s_filter_count < BAT_ADC_FILTER_WINDOW) {
+        s_filter_count++;
+    }
+
+    float sum = 0.0f;
+    for (int i = 0; i < s_filter_count; i++) {
+        sum += s_filter_buf[i];
+    }
+    return sum / (float)s_filter_count;
+}
+
+static uint8_t estimate_percent(int battery_mv)
+{
+    if (battery_mv <= BAT_3S_EMPTY_MV) {
+        return 0;
+    }
+    if (battery_mv >= BAT_3S_FULL_MV) {
+        return 100;
+    }
+    return (uint8_t)(((battery_mv - BAT_3S_EMPTY_MV) * 100) / (BAT_3S_FULL_MV - BAT_3S_EMPTY_MV));
+}
+
+static void battery_measure_once(void)
+{
+    int raw_min = 0, raw_max = 0, raw_median = 0;
+    esp_err_t err = read_raw_block(&raw_min, &raw_max, &raw_median);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "ADC 读取失败: %s", esp_err_to_name(err));
+        return;
+    }
+
+    int filtered_raw = (int)(filter_push((float)raw_median) + 0.5f);
+    int node_mv = raw_to_mv(filtered_raw);
+    int battery_mv = (int)((float)node_mv * BAT_DIV_RATIO + 0.5f);
+    uint8_t percent = estimate_percent(battery_mv);
+
+    battery_sample_t sample = {
+        .raw_min = raw_min,
+        .raw_max = raw_max,
+        .raw_median = raw_median,
+        .filtered_raw = filtered_raw,
+        .node_mv = node_mv,
+        .battery_mv = battery_mv,
+        .percent_est = percent,
+        .calibrated = s_calibrated,
+    };
+
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+        s_latest = sample;
+        s_have_latest = true;
+        xSemaphoreGive(s_lock);
+    }
+
+    ESP_LOGI(TAG,
+             "ADC1_CH0(GPIO%d) raw[min=%d max=%d med=%d filt=%d] 节点=%dmV 电池=%dmV (%.2fV) 估算=%u%% %s 校准=%s",
+             (int)BAT_ADC_GPIO, raw_min, raw_max, raw_median, filtered_raw,
+             node_mv, battery_mv, battery_mv / 1000.0f, (unsigned)percent,
+             "（线性估算，未按 3S 电池曲线标定）",
+             s_calibrated ? "eFuse" : "无(近似)");
+
+    if (node_mv > 2900) {
+        ESP_LOGW(TAG, "分压节点 %d mV 接近 12 dB 衰减量程上限(约 3.1 V)，满电附近可能削顶", node_mv);
+    }
+    if (battery_mv <= BAT_3S_CRITICAL_MV) {
+        ESP_LOGW(TAG, "电池严重低电: %d mV（3S 约 %.2f V/节），请立即充电", battery_mv, battery_mv / 3000.0f);
+    } else if (battery_mv <= BAT_3S_LOW_WARN_MV) {
+        ESP_LOGW(TAG, "电池低电: %d mV（3S 约 %.2f V/节）", battery_mv, battery_mv / 3000.0f);
+    }
+}
+
+static void battery_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(BAT_ADC_FIRST_DELAY_MS));
+
+    for (;;) {
+        battery_measure_once();
+        vTaskDelay(pdMS_TO_TICKS(BAT_ADC_PERIOD_MS));
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * 对外接口
+ * ---------------------------------------------------------------------- */
+void battery_adc_init(void)
+{
+    s_lock = xSemaphoreCreateMutex();
+    configASSERT(s_lock != NULL);
+
+    adc_oneshot_unit_init_cfg_t unit_cfg = {
+        .unit_id = BAT_ADC_UNIT,
+        .ulp_mode = ADC_ULP_MODE_DISABLE,
+    };
+    ESP_ERROR_CHECK(adc_oneshot_new_unit(&unit_cfg, &s_adc));
+
+    adc_oneshot_chan_cfg_t chan_cfg = {
+        .atten = BAT_ADC_ATTEN,
+        .bitwidth = BAT_ADC_BITWIDTH,
+    };
+    ESP_ERROR_CHECK(adc_oneshot_config_channel(s_adc, BAT_ADC_CHANNEL, &chan_cfg));
+
+    s_calibrated = battery_calibration_init();
+
+    /* 理论值：满电 12.6 V -> 节点 2.272 V；分压比 183/33 = 5.5455 */
+    ESP_LOGI(TAG, "3S 电池采样初始化: GPIO%d / ADC1_CH0 / 12dB / 分压 %.0fk:%.0fk (比值 %.4f)",
+             (int)BAT_ADC_GPIO, BAT_DIV_UPPER_OHM / 1000.0f, BAT_DIV_LOWER_OHM / 1000.0f,
+             (double)BAT_DIV_RATIO);
+    ESP_LOGI(TAG, "理论换算: 12.6 V 电池 -> 节点 %.0f mV；9.0 V 电池 -> 节点 %.0f mV",
+             12600.0f / BAT_DIV_RATIO, 9000.0f / BAT_DIV_RATIO);
+
+    BaseType_t ok = xTaskCreate(battery_task, "battery", 3584, NULL, 2, NULL);
+    if (ok != pdPASS) {
+        ESP_LOGE(TAG, "创建 battery 任务失败");
+    }
+}
+
+bool battery_adc_get_latest(battery_sample_t *out)
+{
+    if (out == NULL || s_lock == NULL) {
+        return false;
+    }
+    bool have = false;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+        if (s_have_latest) {
+            *out = s_latest;
+            have = true;
+        }
+        xSemaphoreGive(s_lock);
+    }
+    return have;
 }

@@ -29,7 +29,9 @@ static void amp_off_timer_cb(TimerHandle_t t)
     amp_set_power(false);
 }
 
-void amp_init(void)
+/* 两个入口共用的硬件初始化：SHDN 开启、MUTE 拉低（静音），并创建延时关断定时器。
+ * 调用后功放处于"已供电但静音"的安全状态。 */
+static void amp_hw_init_muted(void)
 {
     gpio_config_t io = {
         .pin_bit_mask = (1ULL << AMP_MUTE_GPIO) | (1ULL << AMP_SHDN_GPIO),
@@ -40,19 +42,34 @@ void amp_init(void)
     };
     gpio_config(&io);
 
-    /* 上电防爆音：先静音上电，稳定后再取消静音 */
+    /* 上电防爆音：先静音上电 */
     gpio_set_level(AMP_SHDN_GPIO, 1);   /* SHDN 拉高：开启 */
     gpio_set_level(AMP_MUTE_GPIO, 0);   /* MUTE 拉低：先静音 */
     s_powered = true;
     s_muted = true;
+
+    s_off_timer = xTimerCreate("amp_off", pdMS_TO_TICKS(AMP_PAUSE_OFF_DELAY_MS),
+                               pdFALSE, NULL, amp_off_timer_cb);
+}
+
+void amp_init(void)
+{
+    amp_hw_init_muted();
+
+    /* 上电防爆音：稳定后再取消静音 */
     vTaskDelay(pdMS_TO_TICKS(AMP_POWER_ON_DELAY_MS));  /* 软启动延时 */
     gpio_set_level(AMP_MUTE_GPIO, 1);   /* MUTE 拉高：取消静音 */
     s_muted = false;
 
-    s_off_timer = xTimerCreate("amp_off", pdMS_TO_TICKS(AMP_PAUSE_OFF_DELAY_MS),
-                               pdFALSE, NULL, amp_off_timer_cb);
-
     ESP_LOGI(TAG, "PAM8403 初始化完成：SHDN=1(开启) MUTE=1(非静音)");
+}
+
+/* 新版 PCB 硬件测试用：上电只供电、保持静音，由测试状态机在 MUX 与 I2S 就绪后
+ * 再调用 amp_set_mute(false) 解除静音。原版 amp_init() 行为完全不变。 */
+void amp_init_quiet(void)
+{
+    amp_hw_init_muted();
+    ESP_LOGI(TAG, "PAM8403 静音初始化完成：SHDN=1(开启) MUTE=0(保持静音，等待测试状态机解除)");
 }
 
 void amp_set_mute(bool mute)

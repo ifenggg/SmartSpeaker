@@ -41,6 +41,15 @@ extern "C" {
 void amp_init(void);
 
 /**
+ * @brief 初始化（静音版）：上电 SHDN=1(开启)、MUTE=0(保持静音)，不自动解除静音。
+ *
+ * 供新版 PCB 硬件测试固件使用：上电时 MUX 和 I2S 都还没就绪，功放必须先静音，
+ * 等测试状态机完成"禁用 MUX -> 选通 -> 启动 I2S -> 使能 MUX"后再解除静音。
+ * 原版固件仍使用 amp_init()，行为不变。
+ */
+void amp_init_quiet(void);
+
+/**
  * @brief 静音控制
  * @param mute true=静音(MUTE 拉低) false=取消静音(MUTE 拉高)
  */

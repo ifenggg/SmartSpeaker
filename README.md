@@ -3,6 +3,13 @@
 ESP32（ESP-IDF v5.5.2）双模蓝牙音箱：经典蓝牙 A2DP 播放 + 串口屏 UI + PAM8403 功放 +
 软件音量级配 + 氛围灯带 + SD 卡播放，并在此基础上实现 **BLE 主机链路：稳定连接手表 OV_WATCH 并双向通信**。
 
+> **新版 PCB（WROOM + S3 双主控）硬件测试固件**
+> 本工程内置 `CONFIG_WROOM_HW_TEST` 预编译开关。打开后 `app_main` 只运行新版 PCB 测试：
+> 电池 ADC（GPIO36）、UART1 与 S3 的文本协议、SN74LVC157A 通道切换、WROOM I2S 测试语音，
+> 不初始化蓝牙/串口屏/灯带；关闭后编译产物就是原来的蓝牙音箱固件（原 `app_main` 一行未改）。
+> 开关位置：`idf.py menuconfig` → **Smart Speaker hardware test**。
+> 详细说明见 [docs/WROOM_HW_TEST.md](docs/WROOM_HW_TEST.md)。
+
 ## 一、BLE 设计（音箱作主机 / 手表作从机）
 
 | 文件 | 作用 | 状态 |

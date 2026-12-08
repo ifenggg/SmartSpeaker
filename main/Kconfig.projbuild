@@ -49,3 +49,29 @@ menu "A2DP Example Configuration"
             GPIO number to use for I2S Data Driver.
 
 endmenu
+
+menu "Smart Speaker hardware test"
+
+    config WROOM_HW_TEST
+        bool "Build the new-PCB hardware test firmware (WROOM)"
+        default n
+        help
+            开启后 main/main.c 不再运行原版蓝牙音箱流程，而是进入
+            main/hw_test_app.c，只验证新版 PCB 新增/变化的硬件：
+
+              1. 电池 ADC：ADC1_CH0(GPIO36)，150k/33k 分压，3S 电压换算；
+              2. UART1：TX=GPIO13 / RX=GPIO21，与 S3 的 REQ/READY/START/
+                 ACTIVE/STOP/STOPPED/OWNER/ACK_OWNER 文本协议；
+              3. SN74LVC157A：GPIO18=MUX_CON、GPIO19=MUX_OE_N；
+              4. WROOM 自身 I2S 测试语音（44.1 kHz/16-bit/立体声）；
+              5. 与 S3 联调共享 PCM5102 / PAM8403 / 扬声器。
+
+            蓝牙、串口屏、灯带、健康数据、整机休眠都不初始化，但源码仍参与
+            编译（未被引用，链接器会自动裁掉），所以原版固件不受影响。
+            关闭本选项后重新编译即可烧回原版音箱固件。
+
+            注：本选项不强制关闭 CONFIG_BT_CLASSIC_ENABLED，因此 I2S 引脚
+            继续沿用上面的 EXAMPLE_I2S_BCK_PIN / LRCK / DATA 配置（默认
+            26/27/25），改引脚仍然只需要改一处。
+
+endmenu

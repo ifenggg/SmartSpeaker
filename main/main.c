@@ -1,3 +1,29 @@
+/* =====================================================================
+ * 【预编译开关】新版 PCB 硬件测试固件 / 原版蓝牙音箱固件
+ * ---------------------------------------------------------------------
+ * CONFIG_WROOM_HW_TEST=y（menuconfig: "Smart Speaker hardware test"）时：
+ *   本文件只保留一个极小的 app_main()，把控制权交给 main/hw_test_app.c；
+ *   蓝牙、串口屏、灯带、健康数据、休眠看护都不会被初始化。
+ * 关闭该选项（默认）时：
+ *   下面整段就是原版固件，逻辑与之前完全一致（未做任何行为修改）。
+ *
+ * 这样一份工程可以编出两套固件，源码不用复制粘贴：
+ *   原版：CONFIG_WROOM_HW_TEST=n -> idf.py build -> 烧录即恢复音箱功能
+ *   测试：CONFIG_WROOM_HW_TEST=y -> idf.py build -> 只验证新版 PCB 新增硬件
+ * ===================================================================== */
+#include "sdkconfig.h"
+
+#if CONFIG_WROOM_HW_TEST
+
+#include "hw_test_app.h"
+
+void app_main(void)
+{
+    hw_test_app_main();
+}
+
+#else  /* ---------------- 原版固件（以下内容未改动） ---------------- */
+
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -184,15 +210,15 @@ void app_main(void)
  *       启用方式：去掉对应的 #if 0 / 注释。
  * ===================================================================== */
 
-#if 0   /* ---------- 调试项 1：ADC 电量检测（本阶段明确禁止启用） ----------
- * 当前阶段要求：**不能初始化 ADC，也不能调用 ADC 电量采集**。
- * 因此 adc_init() 不参与上电流程，全局 battery 也不会被更新；
- * 串口屏显示的电量由 main/ui.c 固定发送 60（s_battery 初值）。
- * 以后硬件确认（电池分压接到 GPIO14 / ADC2_CH6）后，再：
- *   1) 去掉下面 adc_init() 的注释；
- *   2) 恢复 main/adc.c 里被注释掉的 ui_set_battery(battery) 调用。
+#if 0   /* ---------- 调试项 1：电池 ADC（原版固件默认不启用） ----------
+ * 原版固件当前不初始化电池 ADC，串口屏电量固定为 60（main/ui.c 的 s_battery 初值）。
+ *
+ * 注意：main/adc.c 已按新版 PCB 改写为 ADC1_CH0(GPIO36)、150k:33k 分压，
+ * 对外接口是 battery_adc_init()；旧的 adc_init() 与 GPIO14/ADC2_CH6 假定已移除。
+ * 新版 PCB 的完整验证请使用 CONFIG_WROOM_HW_TEST=y 的测试固件
+ * （见 docs/WROOM_HW_TEST.md），不要在这个原版分支里直接启用。
  */
-    // adc_init();      //ADC 电量检测（每 3 秒首测，之后每分钟一次；低电量联动功放）
+    // battery_adc_init();   // 新版电池采样（ADC1_CH0=GPIO36，3S 分压）
 #endif  /* ---------------- 调试项 1 结束 ---------------- */
 
 #if 0   /* ---------- 调试项 2：上电自动跑灯效（当前不需要：灯带上电必须是灭的） ----------
@@ -230,3 +256,5 @@ static void hci_debug_start(void)
     ble_debug_start();  //【调试阶段代码，已停用】连上后每 5 秒发 $PING,<序号> 并打印收到的帧
 }
 #endif  /* ---------------- 调试项 3 结束 ---------------- */
+
+#endif /* CONFIG_WROOM_HW_TEST */
