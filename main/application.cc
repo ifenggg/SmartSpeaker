@@ -17,10 +17,134 @@
 #include <arpa/inet.h>
 #include <cJSON.h>
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 
 #define TAG "Application"
+
+static const char* DeviceStateNameCn(DeviceState state) {
+    switch (state) {
+        case kDeviceStateUnknown:
+            return "未知";
+        case kDeviceStateStarting:
+            return "启动中";
+        case kDeviceStateWifiConfiguring:
+            return "配网中";
+        case kDeviceStateIdle:
+            return "空闲";
+        case kDeviceStateConnecting:
+            return "连接服务器";
+        case kDeviceStateListening:
+            return "聆听中";
+        case kDeviceStateSpeaking:
+            return "语音播放/说话";
+        case kDeviceStateNotifying:
+            return "通知播放";
+        case kDeviceStateUpgrading:
+            return "升级中";
+        case kDeviceStateActivating:
+            return "激活中";
+        case kDeviceStateAudioTesting:
+            return "音频测试";
+        case kDeviceStateFatalError:
+            return "致命错误";
+        default:
+            return "未知状态";
+    }
+}
+
+namespace {
+
+constexpr uint32_t kListeningNoVoiceTimeoutSeconds = 8;
+
+bool DecodeUtf8CodePoint(const std::string& text, size_t& offset, uint32_t& codepoint) {
+    const unsigned char first = static_cast<unsigned char>(text[offset]);
+    if (first < 0x80) {
+        codepoint = first;
+        ++offset;
+        return true;
+    }
+
+    int continuation_count = 0;
+    uint32_t value = 0;
+    uint32_t minimum = 0;
+    if ((first & 0xE0) == 0xC0) {
+        continuation_count = 1;
+        value = first & 0x1F;
+        minimum = 0x80;
+    } else if ((first & 0xF0) == 0xE0) {
+        continuation_count = 2;
+        value = first & 0x0F;
+        minimum = 0x800;
+    } else if ((first & 0xF8) == 0xF0) {
+        continuation_count = 3;
+        value = first & 0x07;
+        minimum = 0x10000;
+    } else {
+        ++offset;
+        return false;
+    }
+
+    if (offset + static_cast<size_t>(continuation_count) >= text.size()) {
+        offset = text.size();
+        return false;
+    }
+    for (int i = 1; i <= continuation_count; ++i) {
+        const unsigned char c = static_cast<unsigned char>(text[offset + i]);
+        if ((c & 0xC0) != 0x80) {
+            ++offset;
+            return false;
+        }
+        value = (value << 6) | (c & 0x3F);
+    }
+    offset += static_cast<size_t>(continuation_count) + 1;
+    if (value < minimum) {
+        return false;
+    }
+    codepoint = value;
+    return true;
+}
+
+std::string NormalizeVoiceExitText(const std::string& text) {
+    std::string normalized;
+    normalized.reserve(text.size());
+    size_t offset = 0;
+    while (offset < text.size()) {
+        const size_t start = offset;
+        uint32_t codepoint = 0;
+        if (!DecodeUtf8CodePoint(text, offset, codepoint)) {
+            continue;
+        }
+        const bool cjk = (codepoint >= 0x3400 && codepoint <= 0x4DBF) ||
+                         (codepoint >= 0x4E00 && codepoint <= 0x9FFF);
+        const bool ascii_alnum = (codepoint >= '0' && codepoint <= '9') ||
+                                 (codepoint >= 'A' && codepoint <= 'Z') ||
+                                 (codepoint >= 'a' && codepoint <= 'z');
+        if (cjk || ascii_alnum) {
+            normalized.append(text, start, offset - start);
+        }
+    }
+    return normalized;
+}
+
+bool IsVoiceExitCommand(const std::string& text) {
+    static constexpr const char* const kCommands[] = {
+        "退出小智", "结束对话", "切回蓝牙", "退出对话", "回到蓝牙",
+    };
+    const std::string normalized = NormalizeVoiceExitText(text);
+    if (normalized.empty()) {
+        return false;
+    }
+    for (const char* command : kCommands) {
+        if (normalized == command) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
 
 Application::Application() : notify_player_(audio_service_) {
     event_group_ = xEventGroupCreate();
@@ -77,6 +201,7 @@ void Application::Initialize() {
     auto codec = board.GetAudioCodec();
     audio_service_.Initialize(codec);
     audio_service_.Start();
+    ESP_LOGI(TAG, "[S3应用] 音频服务初始化完成（麦克风采集与扬声器播放已启动）");
     ESP_LOGI(TAG, "After board/audio init");
     SystemInfo::PrintHeapStats();
 
@@ -131,15 +256,18 @@ void Application::Initialize() {
 
         switch (event) {
             case NetworkEvent::Scanning:
+                ESP_LOGI(TAG, "[S3网络] 正在扫描 Wi-Fi");
                 display->ShowNotification(Lang::Strings::SCANNING_WIFI, 30000);
                 xEventGroupSetBits(event_group_, MAIN_EVENT_NETWORK_DISCONNECTED);
                 break;
             case NetworkEvent::Connecting: {
                 if (data.empty()) {
                     // Cellular network - registering without carrier info yet
+                    ESP_LOGI(TAG, "[S3网络] 正在注册蜂窝网络");
                     display->SetStatus(Lang::Strings::REGISTERING_NETWORK);
                 } else {
                     // WiFi or cellular with carrier info
+                    ESP_LOGI(TAG, "[S3网络] 正在连接 Wi-Fi: %s", data.c_str());
                     std::string msg = Lang::Strings::CONNECT_TO;
                     msg += data;
                     msg += "...";
@@ -150,18 +278,22 @@ void Application::Initialize() {
             case NetworkEvent::Connected: {
                 std::string msg = Lang::Strings::CONNECTED_TO;
                 msg += data;
+                ESP_LOGI(TAG, "[S3网络] Wi-Fi 已连接: %s", data.c_str());
                 display->ShowNotification(msg.c_str(), 30000);
                 xEventGroupSetBits(event_group_, MAIN_EVENT_NETWORK_CONNECTED);
                 break;
             }
             case NetworkEvent::Disconnected:
+                ESP_LOGW(TAG, "[S3网络] Wi-Fi 已断开，等待自动重连");
                 xEventGroupSetBits(event_group_, MAIN_EVENT_NETWORK_DISCONNECTED);
                 break;
             case NetworkEvent::WifiConfigModeEnter:
                 // WiFi config mode enter is handled by WifiBoard internally
+                ESP_LOGW(TAG, "[S3网络] 进入 Wi-Fi 配网模式");
                 break;
             case NetworkEvent::WifiConfigModeExit:
                 // WiFi config mode exit is handled by WifiBoard internally
+                ESP_LOGI(TAG, "[S3网络] 退出 Wi-Fi 配网模式，准备重新连接");
                 break;
             // Cellular modem specific events
             case NetworkEvent::ModemDetecting:
@@ -202,7 +334,7 @@ void Application::Run() {
         MAIN_EVENT_NETWORK_CONNECTED | MAIN_EVENT_NETWORK_DISCONNECTED | MAIN_EVENT_TOGGLE_CHAT |
         MAIN_EVENT_START_LISTENING | MAIN_EVENT_STOP_LISTENING | MAIN_EVENT_ACTIVATION_DONE |
         MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_PLAYBACK_DRAINED | MAIN_EVENT_STARTUP_HINT_TIMEOUT |
-        MAIN_EVENT_PROTOCOL_PENDING;
+        MAIN_EVENT_PROTOCOL_PENDING | MAIN_EVENT_EXIT_AI_SESSION;
 
     while (true) {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
@@ -253,6 +385,10 @@ void Application::Run() {
             HandleStartListeningEvent();
         }
 
+        if (bits & MAIN_EVENT_EXIT_AI_SESSION) {
+            HandleExitAiSessionEvent();
+        }
+
         if (bits & MAIN_EVENT_STOP_LISTENING) {
             HandleStopListeningEvent();
         }
@@ -281,6 +417,7 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_VAD_CHANGE) {
             if (GetDeviceState() == kDeviceStateListening) {
+                listening_no_voice_seconds_ = 0;
                 auto led = Board::GetInstance().GetLed();
                 led->OnStateChanged();
             }
@@ -305,6 +442,27 @@ void Application::Run() {
                 SystemInfo::PrintHeapStats();
                 // SystemInfo::PrintTaskList();
                 // SystemInfo::PrintTaskCpuUsage(pdMS_TO_TICKS(1000));
+            }
+
+            /*
+             * Local no-speech timeout.  Only count while the listening
+             * processor is actually running; deferred starts and TTS follow-up
+             * gaps must not consume the silence budget.
+             */
+            if (GetDeviceState() == kDeviceStateListening &&
+                audio_service_.IsAudioProcessorRunning()) {
+                if (audio_service_.IsVoiceDetected()) {
+                    listening_no_voice_seconds_ = 0;
+                } else if (!listening_timeout_requested_) {
+                    ++listening_no_voice_seconds_;
+                    if (listening_no_voice_seconds_ >= kListeningNoVoiceTimeoutSeconds) {
+                        listening_timeout_requested_ = true;
+                        ESP_LOGW(TAG, "[S3会话] 连续 8 秒无语音活动，请求退出到 Idle");
+                        RequestAiSessionExit("8 秒无语音输入");
+                    }
+                }
+            } else {
+                listening_no_voice_seconds_ = 0;
             }
         }
         if (bits & MAIN_EVENT_STARTUP_HINT_TIMEOUT) {
@@ -694,17 +852,23 @@ void Application::InitializeProtocol() {
         } else if (strcmp(type->valuestring, "stt") == 0) {
             auto text = cJSON_GetObjectItem(root, "text");
             if (cJSON_IsString(text)) {
+                std::string message(text->valuestring);
+                const bool exit_command = IsVoiceExitCommand(message);
                 std::vector<TextGlyph> glyphs;
                 uint8_t bpp = 0;
                 if (!TextGlyphPayload::Parse(root, glyphs, bpp)) {
                     glyphs.clear();
                 }
-                ESP_LOGI(TAG, ">> %s", text->valuestring);
-                Schedule([display, message = std::string(text->valuestring),
-                          glyphs = std::move(glyphs), bpp]() {
-                    display->AddTextGlyphs(glyphs, bpp);
-                    display->SetChatMessage("user", message.c_str());
-                });
+                ESP_LOGI(TAG, ">> %s", message.c_str());
+                Schedule(
+                    [display, message = std::move(message), glyphs = std::move(glyphs), bpp]() {
+                        display->AddTextGlyphs(glyphs, bpp);
+                        display->SetChatMessage("user", message.c_str());
+                    });
+                if (exit_command) {
+                    ESP_LOGI(TAG, "[S3会话] 检测到语音退出命令");
+                    RequestAiSessionExit("语音命令");
+                }
             }
         } else if (strcmp(type->valuestring, "llm") == 0) {
             auto emotion = cJSON_GetObjectItem(root, "emotion");
@@ -814,6 +978,11 @@ void Application::ToggleChatState() { xEventGroupSetBits(event_group_, MAIN_EVEN
 void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_START_LISTENING); }
 
 void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING); }
+
+void Application::RequestAiSessionExit(const char* reason) {
+    ESP_LOGI(TAG, "[S3会话] 请求退出 AI 会话：%s", reason != nullptr ? reason : "");
+    xEventGroupSetBits(event_group_, MAIN_EVENT_EXIT_AI_SESSION);
+}
 
 void Application::HandleToggleChatEvent() {
     auto state = GetDeviceState();
@@ -932,6 +1101,34 @@ void Application::HandleStopListeningEvent() {
     }
 }
 
+void Application::HandleExitAiSessionEvent() {
+    const DeviceState state = GetDeviceState();
+    if (state != kDeviceStateListening && state != kDeviceStateSpeaking &&
+        state != kDeviceStateNotifying) {
+        return;
+    }
+
+    if (state == kDeviceStateNotifying) {
+        StopNotification();
+    } else if (state == kDeviceStateSpeaking) {
+        AbortSpeaking(kAbortReasonNone);
+    }
+
+    if (protocol_) {
+        if (state == kDeviceStateListening) {
+            protocol_->SendStopListening();
+        }
+        if (protocol_->IsAudioChannelOpened()) {
+            protocol_->CloseAudioChannel();
+        }
+    }
+
+    if (GetDeviceState() != kDeviceStateIdle) {
+        SetDeviceState(kDeviceStateIdle);
+    }
+    ESP_LOGI(TAG, "[S3会话] 已关闭音频通道并退出到 Idle");
+}
+
 void Application::HandleWakeWordDetectedEvent() {
     if (!protocol_) {
         return;
@@ -1033,6 +1230,8 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
 void Application::HandleStateChangedEvent() {
     DeviceState new_state = state_machine_.GetState();
     clock_ticks_ = 0;
+    listening_no_voice_seconds_ = 0;
+    listening_timeout_requested_ = false;
     // Any state change invalidates a pending deferred listening start;
     // the Listening case below re-arms it when needed.
     pending_listening_start_ = false;
@@ -1042,9 +1241,12 @@ void Application::HandleStateChangedEvent() {
     auto led = board.GetLed();
     led->OnStateChanged();
 
+    ESP_LOGI(TAG, "[S3应用] 设备状态切换为: %s", DeviceStateNameCn(new_state));
+
     switch (new_state) {
         case kDeviceStateUnknown:
         case kDeviceStateIdle:
+            board.OnAudioOutputIdle();
             // Keep a just-raised network error visible. SetDeviceState(idle)
             // queues STATE_CHANGED after Alert(), and the idle handler would
             // otherwise wipe the status, emotion, and chat message.
@@ -1063,6 +1265,7 @@ void Application::HandleStateChangedEvent() {
             display->SetChatMessage("system", "");
             break;
         case kDeviceStateListening:
+            board.OnAudioOutputRequested();
             display->SetStatus(Lang::Strings::LISTENING);
             display->SetEmotion("neutral");
 
@@ -1082,6 +1285,7 @@ void Application::HandleStateChangedEvent() {
             }
             break;
         case kDeviceStateSpeaking:
+            board.OnAudioOutputRequested();
             display->SetStatus(Lang::Strings::SPEAKING);
 
             if (listening_mode_ != kListeningModeRealtime) {
@@ -1092,11 +1296,13 @@ void Application::HandleStateChangedEvent() {
             audio_service_.ResetDecoder();
             break;
         case kDeviceStateNotifying:
+            board.OnAudioOutputRequested();
             display->SetStatus(Lang::Strings::SPEAKING);
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
             break;
         case kDeviceStateWifiConfiguring:
+            board.OnAudioOutputIdle();
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(false);
             break;

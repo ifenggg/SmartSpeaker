@@ -83,6 +83,17 @@ public:
     virtual void StartNetwork() = 0;
     virtual void SetNetworkEventCallback(NetworkEventCallback callback) { (void)callback; }
     virtual const char* GetNetworkStateIcon() = 0;
+
+    /**
+     * Optional hooks for boards whose audio output is gated by a shared
+     * hardware path (for example a dual-MCU speaker with an external MUX).
+     * The default implementation does nothing, so existing boards are not
+     * affected.  These are called from the main application task, never from
+     * an audio task.
+     */
+    virtual void OnAudioOutputRequested() {}
+    virtual void OnAudioOutputIdle() {}
+
     virtual bool GetBatteryLevel(int &level, bool& charging, bool& discharging);
     virtual std::string GetSystemInfoJson();
     static const char* ResetReasonName(esp_reset_reason_t reason);

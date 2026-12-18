@@ -1,0 +1,20 @@
+{
+    "type": "smart-speaker-s3",
+    "target": "esp32s3",
+    "builds": [
+        {
+            "name": "smart-speaker-s3",
+            "sdkconfig_append": [
+                "CONFIG_SMART_SPEAKER_AUTO_REQUEST_AUDIO=y"
+            ]
+        },
+        {
+            "name": "smart-speaker-s3-debug",
+            "sdkconfig_append": [
+                "CONFIG_SMART_SPEAKER_AUDIO_DEBUG_METRICS=y",
+                "CONFIG_SMART_SPEAKER_AUTO_REQUEST_AUDIO=y",
+                "CONFIG_SMART_SPEAKER_AUDIO_TEST=y"
+            ]
+        }
+    ]
+}

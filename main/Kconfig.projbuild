@@ -172,6 +172,9 @@ choice BOARD_TYPE
     config BOARD_TYPE_BREAD_COMPACT_NT26
         bool "Bread Compact NT26 4G (面包板)"
         depends on IDF_TARGET_ESP32S3
+    config BOARD_TYPE_SMART_SPEAKER_S3
+        bool "Smart Speaker ESP32-S3 (WROOM dual-MCU)"
+        depends on IDF_TARGET_ESP32S3
     config BOARD_TYPE_BREAD_COMPACT_WIFI
         bool "Bread Compact Wi-Fi (面包板)"
         depends on IDF_TARGET_ESP32S3
@@ -680,6 +683,36 @@ choice BOARD_TYPE
         bool "Zhengchen AI Camera Wi-Fi (征辰科技)"
         depends on IDF_TARGET_ESP32S3
 endchoice
+
+config SMART_SPEAKER_AUTO_REQUEST_AUDIO
+    bool "Smart Speaker S3: auto request audio ownership when AI voice starts"
+    depends on BOARD_TYPE_SMART_SPEAKER_S3
+    default n
+    help
+        When enabled, entering listening/speaking/notifying automatically
+        sends REQ:S3 to WROOM.  When the AI interaction returns to Idle, S3
+        sends RELEASE:S3 and WROOM performs its normal STOP/OWNER:WROOM
+        handover.  The default smart-speaker-s3 build enables this; GPIO1
+        manual requests remain available.
+
+config SMART_SPEAKER_AUDIO_DEBUG_METRICS
+    bool "Smart Speaker S3: log INMP441 RMS/peak debug metrics"
+    depends on BOARD_TYPE_SMART_SPEAKER_S3
+    default n
+    help
+        Print one Chinese RMS/peak/dBFS line per second from the microphone
+        capture path.  This is a bring-up aid; keep it disabled in normal use
+        to avoid serial log load and audio-task disturbance.
+
+config SMART_SPEAKER_AUDIO_TEST
+    bool "Smart Speaker S3: enable raw PCM hardware test voice"
+    depends on BOARD_TYPE_SMART_SPEAKER_S3
+    default n
+    help
+        Embed the 24 kHz mono conversion of docs/s3_test.wav and play it once
+        after S3 obtains audio ownership.  This is a hardware bring-up path
+        only; it is not a replacement for XiaoZhi TTS and must stay disabled
+        for normal AI firmware.
 
 config RESPEAKER_I2S_EXTERNAL_CLOCK_48K
     bool "ReSpeaker: XMOS supplies 48 kHz I2S clocks"
