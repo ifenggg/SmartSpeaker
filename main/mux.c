@@ -7,14 +7,14 @@
  *      绝不允许两颗 MCU 的 I2S 同时接到 PCM5102；
  *   2. 改 MUX_CON 后，只有确认新音源真的在输出（WROOM 已 arm / S3 已 ACTIVE），
  *      调用者才会 mux_enable(true)；
- *   3. 每次状态变化都打日志（GPIO18/19 的实际电平 + 语义）。
+ *   3. 每次状态变化都打日志（MUX_CON_GPIO / MUX_OE_N_GPIO 的实际电平 + 语义）。
  */
 #include "mux.h"
 
 #include "driver/gpio.h"
 #include "esp_log.h"
 
-#include "hw_test_config.h"
+#include "board_config.h"
 
 static const char *TAG = "mux";
 
@@ -67,31 +67,25 @@ void mux_init(void)
 
 void mux_select_wroom(void)
 {
-    if (!s_s3_selected) {
-        return;
-    }
-    /* 只在 MUX 禁用时切换 CON，避免切换瞬间把 S3 的时钟/数据打到 PCM5102 上 */
+    /* 即使当前已经是 WROOM 也重新写一次 CON 并打印，便于确认 GPIO 是否真正被设置 */
     if (s_enabled) {
         ESP_LOGW(TAG, "在 MUX 使能状态下要求切换 CON，先强制禁用");
         mux_enable(false);
     }
     gpio_set_level(MUX_CON_GPIO, MUX_CON_WROOM);
     s_s3_selected = false;
-    ESP_LOGI(TAG, "MUX_CON=0 -> 选 WROOM（GPIO18=%d）", MUX_CON_WROOM);
+    ESP_LOGI(TAG, "MUX_CON=0 -> 选 WROOM（GPIO%d=%d）", (int)MUX_CON_GPIO, MUX_CON_WROOM);
 }
 
 void mux_select_s3(void)
 {
-    if (s_s3_selected) {
-        return;
-    }
     if (s_enabled) {
         ESP_LOGW(TAG, "在 MUX 使能状态下要求切换 CON，先强制禁用");
         mux_enable(false);
     }
     gpio_set_level(MUX_CON_GPIO, MUX_CON_S3);
     s_s3_selected = true;
-    ESP_LOGI(TAG, "MUX_CON=1 -> 选 S3（GPIO18=%d）", MUX_CON_S3);
+    ESP_LOGI(TAG, "MUX_CON=1 -> 选 S3（GPIO%d=%d）", (int)MUX_CON_GPIO, MUX_CON_S3);
 }
 
 void mux_enable(bool enable)
@@ -101,9 +95,10 @@ void mux_enable(bool enable)
     }
     s_enabled = enable;
     gpio_set_level(MUX_OE_N_GPIO, enable ? MUX_OE_ENABLE : MUX_OE_DISABLE);
-    ESP_LOGI(TAG, "MUX_OE_N=%d -> %s（当前选 %s，GPIO19=%d）",
+    ESP_LOGI(TAG, "MUX_OE_N=%d -> %s（当前选 %s，GPIO%d=%d）",
              enable ? MUX_OE_ENABLE : MUX_OE_DISABLE,
              enable ? "使能输出" : "禁用/高阻",
              mux_selected_name(),
+             (int)MUX_OE_N_GPIO,
              enable ? MUX_OE_ENABLE : MUX_OE_DISABLE);
 }

@@ -29,7 +29,7 @@ static void amp_off_timer_cb(TimerHandle_t t)
     amp_set_power(false);
 }
 
-/* 两个入口共用的硬件初始化：SHDN 开启、MUTE 拉低（静音），并创建延时关断定时器。
+/* 初始化入口：SHDN 开启、MUTE 拉低（静音），并创建延时关断定时器。
  * 调用后功放处于"已供电但静音"的安全状态。 */
 static void amp_hw_init_muted(void)
 {
@@ -64,14 +64,6 @@ void amp_init(void)
     ESP_LOGI(TAG, "PAM8403 初始化完成：SHDN=1(开启) MUTE=1(非静音)");
 }
 
-/* 新版 PCB 硬件测试用：上电只供电、保持静音，由测试状态机在 MUX 与 I2S 就绪后
- * 再调用 amp_set_mute(false) 解除静音。原版 amp_init() 行为完全不变。 */
-void amp_init_quiet(void)
-{
-    amp_hw_init_muted();
-    ESP_LOGI(TAG, "PAM8403 静音初始化完成：SHDN=1(开启) MUTE=0(保持静音，等待测试状态机解除)");
-}
-
 void amp_set_mute(bool mute)
 {
     if (mute == s_muted) {
@@ -90,6 +82,11 @@ void amp_set_power(bool on)
         return;
     }
     if (on == s_powered) {
+        /* 即使电源状态不变，也要取消 A2DP 暂停时挂起的延时关断定时器；
+         * 否则播放恢复（或 S3 接管）后，旧定时器仍会在超时后关掉功放。 */
+        if (on && s_off_timer) {
+            xTimerStop(s_off_timer, 0);
+        }
         return;
     }
     s_powered = on;

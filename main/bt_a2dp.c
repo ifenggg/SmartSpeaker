@@ -2,7 +2,8 @@
 #include <stdlib.h>
 #include <bt_a2dp.h>
 #include "ui.h"     /* 串口屏界面状态：判断当前是否停在蓝牙页、推送该页状态 */
-#include "amp.h"    /* 关蓝牙时联动关断功放 amp_set_power() */
+#include "amp.h"
+#include "audio_source.h"    /* 关蓝牙时联动关断功放 audio_source_wroom_amp_set_power() */
 #include "ble_client.h" /* 整机休眠：BLE 主机链路的收尾/恢复 */
 #include "ble_gap.h"    /* 整机休眠唤醒后重新注册 GAP 回调 */
 
@@ -214,6 +215,7 @@ void bt_app_shutdown(void)
         return;
     }
     s_bt_a2dp_on = false;
+    audio_source_on_bt_user_control();   /* 用户关闭蓝牙：取消 AI 暂停后的自动恢复意图 */
 
     /* 先让对端暂停播放。**只在真的连着时才发**：没连的时候发会得到 BTC 的
      * "btc_avrc_ct_send_passthrough_cmd() called when RC is not connected" 警告，
@@ -237,7 +239,7 @@ void bt_app_shutdown(void)
      * 否则再次开启蓝牙（bton）时事件只能进队列却无人处理，界面表现为"完全没反应" */
     bt_tasks_resume();
     write_data_sleep_flag = 0;
-    amp_set_power(false);           // 蓝牙关闭 → 关断功放
+    audio_source_wroom_amp_set_power(false);           // 蓝牙关闭 → 关断功放
 
     /* ---------- 反初始化顺序：**AVRCP 必须先于 A2DP** ----------
      * ESP-IDF 的 esp_avrc_api.h 明确要求 "AVRC should be deinitialized before A2DP"；

@@ -19,7 +19,7 @@ extern "C" {
 #endif
 
 /**
- * @brief 初始化 GPIO18/19：先定死电平（CON=WROOM、OE=禁用）再切输出，避免上电毛刺。
+ * @brief 初始化 MUX 控制脚：先定死电平（CON=WROOM、OE=禁用）再切输出，避免上电毛刺。
  */
 void mux_init(void);
 

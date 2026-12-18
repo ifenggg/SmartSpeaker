@@ -8,6 +8,7 @@
 #include "bt_app_core.h"
 #include "bt_app_av.h"
 #include "amp.h"
+#include "audio_source.h"
 #include "audio_vol.h"
 #include "esp_bt_main.h"
 #include "esp_bt_device.h"
@@ -288,7 +289,7 @@ static void volume_set_by_controller(uint8_t volume)
 
     /* 静音判据统一改为"本机音量"：原实现用 s_volume 判断，而 s_volume 初值为 0，
      * 手机未上报绝对音量前会把功放永久静音（既有缺陷）。 */
-    amp_set_mute(audio_vol_get() == 0);
+    audio_source_wroom_amp_set_mute(audio_vol_get() == 0);
 }
 
 static void volume_set_by_local_host(uint8_t volume)
@@ -310,7 +311,7 @@ static void volume_set_by_local_host(uint8_t volume)
         esp_avrc_tg_send_rn_rsp(ESP_AVRC_RN_VOLUME_CHANGE, ESP_AVRC_RN_RSP_CHANGED, &rn_param);
         s_volume_notify = false;
     }
-    amp_set_mute(audio_vol_get() == 0);   // 音量联动：本机音量=0 自动静音
+    audio_source_wroom_amp_set_mute(audio_vol_get() == 0);   // 音量联动：本机音量=0 自动静音
 }
 
 // static void volume_change_simulation(void *arg)
@@ -341,6 +342,7 @@ static void bt_av_hdl_a2d_evt(uint16_t event, void *p_param)
             s_a2d_conn_state_str[a2d->conn_stat.state], bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
         //断开连接
         if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
+            audio_source_on_bt_user_control();   // 断开连接后不再自动恢复蓝牙播放
             esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);  //设置蓝牙为可连接和可发现模式
             if(ui_get_page() == UI_PAGE_BT)
                 ui_push_bt_conn_state();
@@ -352,7 +354,7 @@ static void bt_av_hdl_a2d_evt(uint16_t event, void *p_param)
              * （use-after-free）；两者内部都有幂等守卫。 */
             bt_i2s_task_shut_down();
             bt_i2s_driver_uninstall();  //卸载iis驱动器和相关任务
-            amp_set_power(false);   // 蓝牙断开 → 关断功放
+            audio_source_wroom_amp_set_power(false);   // 蓝牙断开 → 关断功放
             bt_con_flag = 0;        // 【修复】断开后清零连接标志，否则后续"关蓝牙"会重复反初始化 I2S
         } 
         //连接成功
@@ -385,10 +387,11 @@ static void bt_av_hdl_a2d_evt(uint16_t event, void *p_param)
         //音频开始，重置音频包计数器
         if (ESP_A2D_AUDIO_STATE_STARTED == a2d->audio_stat.state) {
             s_pkt_cnt = 0;
-            amp_set_power(true);            // 音频开始 → 唤醒功放
-            amp_set_mute(audio_vol_get() == 0);    // 音量联动：本机音量=0→静音
+            audio_source_on_bt_user_control();   // 手机/用户重新开始播放 → 取消自动恢复意图
+            audio_source_wroom_amp_set_power(true);            // 音频开始 → 唤醒功放
+            audio_source_wroom_amp_set_mute(audio_vol_get() == 0);    // 音量联动：本机音量=0→静音
         } else {
-            amp_power_off_delayed(AMP_PAUSE_OFF_DELAY_MS);  // 暂停/停止 → 延时关断
+            audio_source_wroom_amp_power_off_delayed(AMP_PAUSE_OFF_DELAY_MS);  // 暂停/停止 → 延时关断
         }
         break;
     }

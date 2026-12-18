@@ -29,7 +29,7 @@
 #include "esp_adc/adc_cali.h"
 #include "esp_adc/adc_cali_scheme.h"
 
-#include "hw_test_config.h"
+#include "board_config.h"
 
 static const char *TAG = "battery";
 

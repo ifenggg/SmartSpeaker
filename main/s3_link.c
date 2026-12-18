@@ -4,7 +4,7 @@
  *
  * 设计：
  *   - 接收任务用 20 ms 超时轮询 uart_read_bytes，按 '\n' 断行，'\r' 直接忽略；
- *   - 每行解析成 hw_evt_t 投递到主事件队列（不在这里做任何阻塞等待）；
+ *   - 每行解析成 audio_evt_t 投递到主事件队列（不在这里做任何阻塞等待）；
  *   - 发送用互斥锁保护 uart_write_bytes，一行只有几十字节，写进 2 KB 发送环形缓冲
  *     即返回，不会阻塞调用者；
  *   - '#' 开头的行视为注释（方便用串口助手手工注入测试），不产生事件。
@@ -22,7 +22,7 @@
 #include "driver/uart.h"
 #include "esp_log.h"
 
-#include "hw_test_config.h"
+#include "board_config.h"
 
 static const char *TAG = "s3link";
 
@@ -33,15 +33,16 @@ static s3_link_stats_t   s_stats;
 /* -------------------------------------------------------------------------
  * 工具
  * ---------------------------------------------------------------------- */
-static const char *evt_name(hw_evt_type_t type)
+static const char *evt_name(audio_evt_type_t type)
 {
     switch (type) {
-    case HW_EVT_REQ_S3:     return "REQ_S3";
-    case HW_EVT_READY:      return "READY";
-    case HW_EVT_ACTIVE:     return "ACTIVE";
-    case HW_EVT_STOPPED:    return "STOPPED";
-    case HW_EVT_ACK_WROOM:  return "ACK_WROOM";
-    case HW_EVT_ACK_S3:     return "ACK_S3";
+    case AUDIO_EVT_REQ_S3:     return "REQ_S3";
+    case AUDIO_EVT_RELEASE_S3: return "RELEASE_S3";
+    case AUDIO_EVT_READY:      return "READY";
+    case AUDIO_EVT_ACTIVE:     return "ACTIVE";
+    case AUDIO_EVT_STOPPED:    return "STOPPED";
+    case AUDIO_EVT_ACK_WROOM:  return "ACK_WROOM";
+    case AUDIO_EVT_ACK_S3:     return "ACK_S3";
     default:                return "?";
     }
 }
@@ -65,9 +66,9 @@ static bool parse_seq_token(const char *text, char *out, size_t out_size)
     return true;
 }
 
-static void post_event(hw_evt_type_t type, const char *seq)
+static void post_event(audio_evt_type_t type, const char *seq)
 {
-    hw_evt_t evt = {0};
+    audio_evt_t evt = {0};
     evt.type = (uint8_t)type;
     if (seq != NULL) {
         snprintf(evt.seq, sizeof(evt.seq), "%s", seq);
@@ -116,42 +117,49 @@ static void handle_line(char *line)
 
     if (strncmp(line, "REQ:S3,", 7) == 0) {
         if (parse_seq_token(line + 7, seq, sizeof(seq))) {
-            post_event(HW_EVT_REQ_S3, seq);
+            post_event(AUDIO_EVT_REQ_S3, seq);
         } else {
             s_stats.errors++;
             ESP_LOGE(TAG, "REQ 序号非法: %s", line);
         }
+    } else if (strncmp(line, "RELEASE:S3,", 11) == 0) {
+        if (parse_seq_token(line + 11, seq, sizeof(seq))) {
+            post_event(AUDIO_EVT_RELEASE_S3, seq);
+        } else {
+            s_stats.errors++;
+            ESP_LOGE(TAG, "RELEASE 序号非法: %s", line);
+        }
     } else if (strncmp(line, "READY:S3,", 9) == 0) {
         if (parse_seq_token(line + 9, seq, sizeof(seq))) {
-            post_event(HW_EVT_READY, seq);
+            post_event(AUDIO_EVT_READY, seq);
         } else {
             s_stats.errors++;
             ESP_LOGE(TAG, "READY 序号非法: %s", line);
         }
     } else if (strncmp(line, "ACTIVE:S3,", 10) == 0) {
         if (parse_seq_token(line + 10, seq, sizeof(seq))) {
-            post_event(HW_EVT_ACTIVE, seq);
+            post_event(AUDIO_EVT_ACTIVE, seq);
         } else {
             s_stats.errors++;
             ESP_LOGE(TAG, "ACTIVE 序号非法: %s", line);
         }
     } else if (strncmp(line, "STOPPED:S3,", 11) == 0) {
         if (parse_seq_token(line + 11, seq, sizeof(seq))) {
-            post_event(HW_EVT_STOPPED, seq);
+            post_event(AUDIO_EVT_STOPPED, seq);
         } else {
             s_stats.errors++;
             ESP_LOGE(TAG, "STOPPED 序号非法: %s", line);
         }
     } else if (strncmp(line, "ACK_OWNER:WROOM,", 16) == 0) {
         if (parse_seq_token(line + 16, seq, sizeof(seq))) {
-            post_event(HW_EVT_ACK_WROOM, seq);
+            post_event(AUDIO_EVT_ACK_WROOM, seq);
         } else {
             s_stats.errors++;
             ESP_LOGE(TAG, "ACK_OWNER:WROOM 序号非法: %s", line);
         }
     } else if (strncmp(line, "ACK_OWNER:S3,", 13) == 0) {
         if (parse_seq_token(line + 13, seq, sizeof(seq))) {
-            post_event(HW_EVT_ACK_S3, seq);
+            post_event(AUDIO_EVT_ACK_S3, seq);
         } else {
             s_stats.errors++;
             ESP_LOGE(TAG, "ACK_OWNER:S3 序号非法: %s", line);

@@ -40,7 +40,6 @@
 #include "bt_app_av.h"
 #include "audio_vol.h"
 #include "health.h"     /* 健康数据：health 页刷新、$GET,DATA 请求 / $END 停止、睡眠锁定解锁 */
-#include "sd.h"
 #include "power.h"      /* 整机休眠：有效指令计活动 + 唤醒后等外设恢复完成 */
 
 #include "freertos/FreeRTOS.h"
@@ -143,6 +142,12 @@ static void cmd_bt_set_volume(int vol);
 static bool ui_attr_int(const char *cmd, const char *attr, int *out);
 static bool ui_bt_switch_allowed(void);
 
+/* 新版 PCB 没有 SD 卡；旧 SD 引脚已用于 SN74LVC157A，禁用所有 SD 硬件入口。 */
+static void cmd_sd_disabled(void)
+{
+    ESP_LOGW(TAG, "新板没有 SD 卡，SD 命令已禁用（相关引脚已用作 MUX 控制）");
+}
+
 /* ============================ 命令表 ============================ */
 //定义命令与处理函数的映射关系
 typedef struct {
@@ -163,13 +168,13 @@ static const CommandMap commandMap[] = {
     {"btsil",  cmd_bt_mute,     strlen("btsil")},   // 静音（音量开关 n2 同步为"开"）
     {"btnoi",  cmd_bt_unmute,   strlen("btnoi")},   // 开启声音（n2 同步为"关"）
 
-    /* ---- SD 卡（本阶段不开发，仅保留命令入口） ---- */
-    {"sdon",   sd_init,         strlen("sdon")},
-    {"sdoff",  sd_deinit,       strlen("sdoff")},
-    {"sdpau",  sd_pau,          strlen("sdpau")},
-    {"sdpla",  sd_pla,          strlen("sdpla")},
-    {"sdne",   sd_ne,           strlen("sdne")},
-    {"sdla",   sd_la,           strlen("sdla")},
+    /* ---- SD 卡（新版 PCB 没有 SD，相关引脚已用作 MUX；保留命令字但不再初始化硬件） ---- */
+    {"sdon",   cmd_sd_disabled, strlen("sdon")},
+    {"sdoff",  cmd_sd_disabled, strlen("sdoff")},
+    {"sdpau",  cmd_sd_disabled, strlen("sdpau")},
+    {"sdpla",  cmd_sd_disabled, strlen("sdpla")},
+    {"sdne",   cmd_sd_disabled, strlen("sdne")},
+    {"sdla",   cmd_sd_disabled, strlen("sdla")},
 
     /* ---- 灯带（开/关只走 leds_on()/leds_off()，绝不调用 leds_init()） ---- */
     {"ledon",  cmd_led_on,      strlen("ledon")},

@@ -7,8 +7,10 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "esp_log.h"
+#include "esp_err.h"
 #include "bt_app_core.h"
 #include "amp.h"
+#include "audio_source.h"
 #include "audio_vol.h"
 #include "uart.h"       /* ui_res：串口屏命令缓冲（bt_vo 解析音量时读取） */
 #include "bt_app_av.h"  /* bt_con_flag：判断是否连着手机（未连接时不发 AVRCP 命令） */
@@ -78,8 +80,9 @@ static bool s_bt_paused = false;
 
 void bt_sleep(void)
 {
+    audio_source_on_bt_user_control();   /* 用户/外部暂停：取消 AI 暂停后的自动恢复意图 */
     s_bt_paused = true;
-    amp_set_power(false);           // 暂停：立即关断功放（静音且省电）
+    audio_source_wroom_amp_set_power(false);           // 暂停：立即关断功放（静音且省电）
     /* 保持接收音频（write_data_sleep_flag = 1）：手机上再点播放时音箱能立刻跟随 */
     write_data_sleep_flag = 1;
     /* 未连接手机时不发 AVRCP 暂停：BTC 只会警告 "RC is not connected"，
@@ -98,8 +101,9 @@ void bt_sleep(void)
 
 void bt_work(void)
 {
+    audio_source_on_bt_user_control();   /* 用户/外部恢复：取消 AI 暂停后的自动恢复意图 */
     s_bt_paused = false;
-    amp_set_power(true);            // 播放：开启功放
+    audio_source_wroom_amp_set_power(true);            // 播放：开启功放
     write_data_sleep_flag = 1;
     esp_avrc_ct_send_passthrough_cmd(
             1,
@@ -124,6 +128,43 @@ void bt_tasks_resume(void)
 bool bt_is_paused(void)
 {
     return s_bt_paused;
+}
+
+/*
+ * AI 接管蓝牙音频时使用：只发送 AVRCP PAUSE/PLAY，不改变蓝牙任务、功放和
+ * write_data_sleep_flag，也不把这次暂停当成“用户暂停”。由 audio_source 统一
+ * 记录是否需要在归还时恢复音乐。
+ */
+bool bt_avrcp_pause_remote(void)
+{
+    if (!bt_con_flag) {
+        ESP_LOGW("bt_ai", "未连接手机，跳过 AVRCP PAUSE");
+        return false;
+    }
+    esp_err_t err = esp_avrc_ct_send_passthrough_cmd(
+        0, ESP_AVRC_PT_CMD_PAUSE, ESP_AVRC_PT_CMD_STATE_PRESSED);
+    if (err != ESP_OK) {
+        ESP_LOGW("bt_ai", "发送 AVRCP PAUSE 失败: %s", esp_err_to_name(err));
+        return false;
+    }
+    ESP_LOGI("bt_ai", "已向手机发送 AVRCP PAUSE（为 AI 接管暂停蓝牙）");
+    return true;
+}
+
+bool bt_avrcp_play_remote(void)
+{
+    if (!bt_con_flag) {
+        ESP_LOGW("bt_ai", "未连接手机，跳过 AVRCP PLAY");
+        return false;
+    }
+    esp_err_t err = esp_avrc_ct_send_passthrough_cmd(
+        1, ESP_AVRC_PT_CMD_PLAY, ESP_AVRC_PT_CMD_STATE_PRESSED);
+    if (err != ESP_OK) {
+        ESP_LOGW("bt_ai", "发送 AVRCP PLAY 失败: %s", esp_err_to_name(err));
+        return false;
+    }
+    ESP_LOGI("bt_ai", "已向手机发送 AVRCP PLAY（归还音频后恢复蓝牙）");
+    return true;
 }
 
 /* =====================================================================

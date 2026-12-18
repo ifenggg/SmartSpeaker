@@ -82,6 +82,9 @@ extern uint8_t write_data_sleep_flag;
 /* 播放/暂停（调度级开关，不是初始化/反初始化） */
 void bt_sleep(void);
 void bt_work(void);
+/* AI 音频接管专用 AVRCP 控制：不改变蓝牙任务/功放/write_data_sleep_flag */
+bool bt_avrcp_pause_remote(void);
+bool bt_avrcp_play_remote(void);
 /* 关蓝牙时把被挂起的任务恢复回可调度状态（供 bt_app_shutdown 复用） */
 void bt_tasks_resume(void);
 /* 当前是否处于"暂停挂起"状态 */

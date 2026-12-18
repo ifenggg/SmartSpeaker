@@ -1,28 +1,11 @@
 /* =====================================================================
- * 【预编译开关】新版 PCB 硬件测试固件 / 原版蓝牙音箱固件
+ * Smart Speaker WROOM 主控（新版双主控 PCB）
  * ---------------------------------------------------------------------
- * CONFIG_WROOM_HW_TEST=y（menuconfig: "Smart Speaker hardware test"）时：
- *   本文件只保留一个极小的 app_main()，把控制权交给 main/hw_test_app.c；
- *   蓝牙、串口屏、灯带、健康数据、休眠看护都不会被初始化。
- * 关闭该选项（默认）时：
- *   下面整段就是原版固件，逻辑与之前完全一致（未做任何行为修改）。
- *
- * 这样一份工程可以编出两套固件，源码不用复制粘贴：
- *   原版：CONFIG_WROOM_HW_TEST=n -> idf.py build -> 烧录即恢复音箱功能
- *   测试：CONFIG_WROOM_HW_TEST=y -> idf.py build -> 只验证新版 PCB 新增硬件
+ * 音频输出默认走 WROOM A 通道；S3（AI 小智）通过 UART1 发 REQ:S3 时，
+ * 由 audio_source.c 把 SN74LVC157A 切到 B 通道并统一控制 PAM8403。
+ * 整机休眠本轮暂不启用；Home 键当前只实现“从 S3 收回音源”。
  * ===================================================================== */
 #include "sdkconfig.h"
-
-#if CONFIG_WROOM_HW_TEST
-
-#include "hw_test_app.h"
-
-void app_main(void)
-{
-    hw_test_app_main();
-}
-
-#else  /* ---------------- 原版固件（以下内容未改动） ---------------- */
 
 #include <stdio.h>
 #include <string.h>
@@ -38,14 +21,15 @@ void app_main(void)
 #include "ble_client.h"
 // #include "ble_debug.h"   // 【调试阶段代码，已停用】调试帧收发模块（见 main/ble_debug.c 顶部说明）
 #include "amp.h"
+#include "audio_source.h"
+#include "mux.h"
 #include "audio_vol.h"
 #include "led_strip.h"
 #include "uart.h"
 #include "ui.h"          // 串口屏交互层（页面状态机 + 命令分发 + 切页状态补发）
 #include "health.h"      // 手表健康数据（解析 + NVS 保存 + health 页刷新 + 睡眠联动）
-#include "sd.h"
 #include <adc.h>
-#include "power.h"       // 整机休眠看护（静默超时关外设 + light sleep + 串口唤醒）
+#include "power.h"       // 整机休眠看护（本轮暂不启用，power.c 保留）
 
 #define GPIO_INPUT_PIN   (1ULL << GPIO_NUM_0)
 #define LONG_PRESS_TIME 2000  // 长按阈值：2000ms
@@ -154,15 +138,19 @@ void app_main(void)
     esp_reset_reason_t rr = esp_reset_reason();
     ESP_LOGW("esp", "本次启动复位原因: %d (%s)", (int)rr, reset_reason_str(rr));
 
-    /* ---------- 1. 串口屏链路 + 交互层（最先起，方便开机就把状态刷到屏幕） ---------- */
+    /* ---------- 1. 音频切换链路：MUX 安全态 -> 功放 -> UART1 音源管理 ---------- */
+    mux_init();         //SN74LVC157A 先定死 CON=WROOM、OE=禁用
+    amp_init();         //PAM8403 功放初始化（静音/电源控制，防开机爆音）
+    audio_source_init(); //UART1 协议、Home 键（当前仅音源收回）、音源状态机
+
+    /* ---------- 2. 串口屏链路 + 交互层 ---------- */
     uart_2_init();      //串口屏通讯（陶晶驰协议：发送自动补帧尾，接收断帧）
     ui_init();          //串口屏交互层：页面状态机 + 命令分发（必须在 uart_2_init 之后）
 
-    /* ---------- 2. 音频通路（功放 + 软件音量级配） ---------- */
-    amp_init();         //PAM8403 功放初始化（静音/电源控制，防开机爆音）
-    audio_vol_init();   //软件音量级配初始化（必须在蓝牙起流之前，用于消除大音量炸音）
+    /* ---------- 3. 软件音量级配（必须在蓝牙起流之前） ---------- */
+    audio_vol_init();
 
-    /* ---------- 3. 蓝牙：上电即开（双模），同时可由串口屏开关 ----------
+    /* ---------- 4. 蓝牙：上电即开（双模），同时可由串口屏开关 ----------
      * bt_init()        初始化：控制器(BTDM)+Bluedroid，上电只执行一次
      * bt_a2dp_work()   功能层"开"：注册 A2DP/AVRCP 并进入可发现
      * bt_app_shutdown()功能层"关"
@@ -170,26 +158,21 @@ void app_main(void)
     bt_init();          //蓝牙双模开启(总开关：初始化)
     bt_a2dp_work();     //蓝牙功能开启(经典蓝牙 A2DP/AVRCP)
 
-    /* ---------- 4. BLE 主机：连接手表（health 页数据来源） ---------- */
+    /* ---------- 5. BLE 主机：连接手表（health 页数据来源） ---------- */
     ble_client_init();  //BLE GATT Client（主机）：扫描并连接手表 OV_WATCH（服务 0xFFF0 / 特征 0xFFF1）
     health_init();      //健康数据：NVS 载入上次数值 + 注册手表数据回调 + 睡眠标志联动
 
-    /* ---------- 5. 灯带：只初始化不点亮 ----------
+    /* ---------- 6. 灯带：只初始化不点亮 ----------
      * leds_init() 只创建 RMT 资源并把灯带清成"灭"；
      * 点亮/熄灭由串口屏"灯带开关" → leds_on() / leds_off() 控制（调度级，不是初始化）。 */
     leds_init();
 
-    /* ---------- 6. 按键 ---------- */
+    /* ---------- 7. 按键（原版 BOOT0/GPIO0 功能保留；GPIO32 Home 键见 audio_source.c） ---------- */
     key_init();
     xTaskCreate(key_scan, "key_scan", 2048, NULL, 10, NULL);      //创建key扫描任务
 //              入口函数 终端显示函数名 栈深  参数 优先级 句柄
 
-    /* ---------- 7. 整机休眠看护（必须最后起：此时四类活动源都已在计活动） ----------
-     * 连续 POWER_IDLE_TIMEOUT_MS（默认 3 分钟）没有"串口屏有效指令 / 手表 BLE 回传 /
-     * A2DP 音频流 / AVRCP 控制指令"就：关功放 → 关灯带 → 关双模蓝牙 → 进 light sleep；
-     * 唯一唤醒源是串口屏 RX（GPIO16 低电平），醒来后等一条有效指令再恢复外设与蓝牙。
-     * 详见 main/power.h。 */
-    power_init();
+    /* 整机休眠看护本轮暂不开发也不启用（power.c 保留，不调用 power_init()）。 */
 
     // 说明：音箱在本工程中**只作 BLE 主机**，连接手表；
     //       BLE 侧调试代码（main/ble_debug.c、HCI 取证）、手机从机反向方案
@@ -210,15 +193,12 @@ void app_main(void)
  *       启用方式：去掉对应的 #if 0 / 注释。
  * ===================================================================== */
 
-#if 0   /* ---------- 调试项 1：电池 ADC（原版固件默认不启用） ----------
- * 原版固件当前不初始化电池 ADC，串口屏电量固定为 60（main/ui.c 的 s_battery 初值）。
- *
- * 注意：main/adc.c 已按新版 PCB 改写为 ADC1_CH0(GPIO36)、150k:33k 分压，
- * 对外接口是 battery_adc_init()；旧的 adc_init() 与 GPIO14/ADC2_CH6 假定已移除。
- * 新版 PCB 的完整验证请使用 CONFIG_WROOM_HW_TEST=y 的测试固件
- * （见 docs/WROOM_HW_TEST.md），不要在这个原版分支里直接启用。
+#if 0   /* ---------- 调试项 1：电池 ADC（当前不接入串口屏电量） ----------
+ * 新版电池采样驱动在 main/adc.c：battery_adc_init()
+ * （ADC1_CH0=GPIO36，150k:33k 分压）。本轮不接入串口屏，UI 电量保持原值；
+ * 后续接入时再打开这一项。
  */
-    // battery_adc_init();   // 新版电池采样（ADC1_CH0=GPIO36，3S 分压）
+    // battery_adc_init();
 #endif  /* ---------------- 调试项 1 结束 ---------------- */
 
 #if 0   /* ---------- 调试项 2：上电自动跑灯效（当前不需要：灯带上电必须是灭的） ----------
@@ -257,4 +237,3 @@ static void hci_debug_start(void)
 }
 #endif  /* ---------------- 调试项 3 结束 ---------------- */
 
-#endif /* CONFIG_WROOM_HW_TEST */

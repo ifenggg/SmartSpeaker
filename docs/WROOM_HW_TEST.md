@@ -1,4 +1,7 @@
-# WROOM 新版 PCB 硬件测试固件说明
+# WROOM 新版 PCB 硬件测试固件说明（历史文档）
+
+> **测试模式已结束（2026-12-16）**：`CONFIG_WROOM_HW_TEST` 测试固件、测试语音和引脚诊断源码已删除。
+> 本文档保留为硬件 IO、协议与测试记录参考。生产实现见 `main/audio_source.c`、`main/s3_link.c`、`main/mux.c`。
 
 > 适用工程：`D:\Q\ESP32\Smart_Speaker`（ESP-IDF v5.5.2，target `esp32`）
 > 测试对象：新版 PCB 上 **WROOM 侧新增/变化** 的部分

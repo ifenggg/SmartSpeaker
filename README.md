@@ -1,14 +1,16 @@
 # Smart_Speaker（ESP32 双模蓝牙智能音箱）
 
 ESP32（ESP-IDF v5.5.2）双模蓝牙音箱：经典蓝牙 A2DP 播放 + 串口屏 UI + PAM8403 功放 +
-软件音量级配 + 氛围灯带 + SD 卡播放，并在此基础上实现 **BLE 主机链路：稳定连接手表 OV_WATCH 并双向通信**。
+软件音量级配 + 氛围灯带（旧板另有 SD 卡播放，新板已停用），并在此基础上实现 **BLE 主机链路：稳定连接手表 OV_WATCH 并双向通信**。
 
-> **新版 PCB（WROOM + S3 双主控）硬件测试固件**
-> 本工程内置 `CONFIG_WROOM_HW_TEST` 预编译开关。打开后 `app_main` 只运行新版 PCB 测试：
-> 电池 ADC（GPIO36）、UART1 与 S3 的文本协议、SN74LVC157A 通道切换、WROOM I2S 测试语音，
-> 不初始化蓝牙/串口屏/灯带；关闭后编译产物就是原来的蓝牙音箱固件（原 `app_main` 一行未改）。
-> 开关位置：`idf.py menuconfig` → **Smart Speaker hardware test**。
-> 详细说明见 [docs/WROOM_HW_TEST.md](docs/WROOM_HW_TEST.md)。
+> **新版 PCB（WROOM + S3 双主控）**
+> WROOM 继续运行蓝牙、串口屏、灯带、健康等原版功能，同时通过 UART1 与 S3（AI 小智）协商音频所有权：
+> S3 发 `REQ:S3` 时，WROOM 控制 SN74LVC157A 切到 B 通道，S3 音频经 PCM5102/PAM8403 输出。
+> S3 进入 AI Idle 后发送 `RELEASE:S3,<seq>` 自动归还音源；WROOM 切到 S3 时如果蓝牙正在播放，会主动发 AVRCP PAUSE，归还时只恢复“本机暂停且用户未再改动”的播放。
+> WROOM 侧实现见 [main/audio_source.c](main/audio_source.c)；GPIO32 Home 键当前只实现“从 S3 收回音源”，其它功能后续开发。
+> 新板没有 SD 卡，SD 命令已禁用；整机休眠本轮暂不启用。
+> 硬件测试阶段的记录见 [docs/WROOM_HW_TEST.md](docs/WROOM_HW_TEST.md)（该测试固件已删除）。
+> AI 小智（S3）工程在 `AI_xiaozhi_esp32-s3/` 目录。
 
 ## 一、BLE 设计（音箱作主机 / 手表作从机）
 

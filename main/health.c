@@ -29,7 +29,8 @@
 #include "power.h"          /* 整机休眠：手表 BLE 数据回传算活动 */
 #include "ble_client.h"     /* ble_client_get_state / ble_client_send / ble_client_set_rx_cb */
 #include "bt_app_core.h"    /* bt_sleep（AVRCP 暂停 + 关功放） */
-#include "amp.h"            /* amp_set_power */
+#include "amp.h"
+#include "audio_source.h"            /* amp_set_power */
 #include "led_strip.h"      /* leds_on / leds_off / leds_set_dim_permille */
 #include "audio_vol.h"      /* audio_vol_set_dim_permille */
 
@@ -596,7 +597,7 @@ static void health_unlock(const char *why)
     s_dim = 1000;
     health_dim_apply();
     leds_on();                              /* 恢复灯带（保存的 RGB / 原灯效） */
-    amp_set_power(true);                    /* 恢复功放（音乐由 btpla / A2DP 侧负责） */
+    audio_source_wroom_amp_set_power(true);                    /* 恢复功放（音乐由 btpla / A2DP 侧负责） */
     ESP_LOGW(TAG, "睡眠锁定已解除（%s）→ 音量与灯带恢复正常", why);
 }
 
