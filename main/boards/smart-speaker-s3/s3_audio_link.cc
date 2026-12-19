@@ -50,7 +50,9 @@ bool S3AudioLink::Initialize(SmartSpeakerAudioCodec* codec, const S3AudioLinkCon
     codec_->SetTransportAllowed(false);
 
     command_queue_ = xQueueCreate(8, sizeof(uint8_t));
-    if (command_queue_ == nullptr) {
+    controls_ = xQueueCreate(1, sizeof(ControlRequest));
+    results_ = xQueueCreate(1, sizeof(ControlResult));
+    if (!command_queue_ || !controls_ || !results_) {
         ESP_LOGE(TAG, "[S3通信] 创建命令队列失败");
         return false;
     }
@@ -249,6 +251,7 @@ void S3AudioLink::Task() {
             }
         }
 
+        PollControl();
         HandleReleaseRequest();
         CheckTimeout();
         LogPeriodicStatus();
@@ -318,11 +321,67 @@ void S3AudioLink::MaybeRequestPendingOwnership() {
     RequestOwnership();
 }
 
+bool S3AudioLink::ExecuteControl(VoiceControl command) {
+    if (!initialized_.load())
+        return false;
+    if (++control_counter_ == 0)
+        ++control_counter_;
+    ControlRequest request{command, control_counter_, NowMs()};
+    if (xQueueSend(controls_, &request, 0) != pdTRUE)
+        return false;
+    ControlResult reply{};
+    while (NowMs() - request.started < 2600) {
+        if (xQueueReceive(results_, &reply, pdMS_TO_TICKS(100)) == pdTRUE &&
+            reply.seq == request.seq)
+            return reply.ok;
+    }
+    return false;
+}
+
+void S3AudioLink::PollControl() {
+    auto& r = pending_control_;
+    if (!r.seq && xQueueReceive(controls_, &r, 0) == pdTRUE) {
+        const auto& c = r.command;
+        if (NowMs() - r.started < 2000 && GetOwner() == Owner::S3 && GetState() == State::Active &&
+            (c.percent < 0 ? SendLine("CTRL:%s,%lu", c.name, (unsigned long)r.seq)
+                           : SendLine("CTRL:%s,%lu,%d", c.name, (unsigned long)r.seq, c.percent))) {
+            return;
+        }
+    } else if (!r.seq || NowMs() - r.started < 2000) {
+        return;
+    }
+    // Never replay a relative change or track skip after an ambiguous timeout.
+    ESP_LOGW(TAG, "CTRL failed or timed out: %s", r.command.name);
+    ControlResult result{r.seq, false};
+    r = {};
+    xQueueOverwrite(results_, &result);
+}
+
+bool S3AudioLink::ProcessControlReply(const char* line) {
+    const bool ok = strncmp(line, "CTRL_ACK:", 9) == 0;
+    if (!ok && strncmp(line, "CTRL_ERR:", 9) != 0)
+        return false;
+    auto& r = pending_control_;
+    if (!r.seq)
+        return true;
+    if (!MatchesControlReply(line, r.command.name, r.seq)) {
+        ESP_LOGW(TAG, "Ignoring mismatched CTRL reply: %s", line);
+        return true;
+    }
+    ESP_LOGI(TAG, "RX %s", line);
+    ControlResult result{r.seq, ok};
+    r = {};
+    xQueueOverwrite(results_, &result);
+    return true;
+}
+
 void S3AudioLink::ProcessLine(char* line) {
     size_t length = 0;
     if (!TrimLine(line, &length)) {
         return;
     }
+    if (ProcessControlReply(line))
+        return;
     if (line[0] == '#') {
         ESP_LOGI(TAG, "[S3通信] 忽略注释行: %s", line);
         return;

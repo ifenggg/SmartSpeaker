@@ -106,7 +106,7 @@ bool DecodeUtf8CodePoint(const std::string& text, size_t& offset, uint32_t& code
     return true;
 }
 
-std::string NormalizeVoiceExitText(const std::string& text) {
+std::string NormalizeVoiceText(const std::string& text) {
     std::string normalized;
     normalized.reserve(text.size());
     size_t offset = 0;
@@ -128,11 +128,10 @@ std::string NormalizeVoiceExitText(const std::string& text) {
     return normalized;
 }
 
-bool IsVoiceExitCommand(const std::string& text) {
+bool IsVoiceExitCommand(const std::string& normalized) {
     static constexpr const char* const kCommands[] = {
         "退出小智", "结束对话", "切回蓝牙", "退出对话", "回到蓝牙",
     };
-    const std::string normalized = NormalizeVoiceExitText(text);
     if (normalized.empty()) {
         return false;
     }
@@ -399,6 +398,8 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
+                if (local_control_)
+                    continue;
                 if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
                     // Drop the remaining packets. Leaving them in the queue would
                     // stall the Opus codec task (it waits for queue space), which in
@@ -749,12 +750,14 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
-        if (GetDeviceState() == kDeviceStateSpeaking) {
+        if (!suppress_cloud_reply_ && GetDeviceState() == kDeviceStateSpeaking) {
             audio_service_.PushPacketToDecodeQueue(std::move(packet));
         }
     });
 
     protocol_->OnAudioChannelOpened([this, codec, &board]() {
+        if (!local_control_)
+            suppress_cloud_reply_ = false;
         board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         if (protocol_->server_sample_rate() != codec->output_sample_rate()) {
             ESP_LOGW(TAG,
@@ -766,7 +769,11 @@ void Application::InitializeProtocol() {
 
     protocol_->OnAudioChannelClosed([this, &board]() {
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        if (local_control_)
+            return;
         Schedule([this]() {
+            if (local_control_)
+                return;
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
             SetDeviceState(kDeviceStateIdle);
@@ -780,6 +787,11 @@ void Application::InitializeProtocol() {
             ESP_LOGW(TAG, "Incoming JSON message has no type");
             return;
         }
+        if (suppress_cloud_reply_ &&
+            (strcmp(type->valuestring, "tts") == 0 || strcmp(type->valuestring, "stt") == 0 ||
+             strcmp(type->valuestring, "llm") == 0 ||
+             (local_control_ && strcmp(type->valuestring, "notify") == 0)))
+            return;
         if (strcmp(type->valuestring, "notify") == 0) {
             auto audio_url = cJSON_GetObjectItem(root, "audio_url");
             if (!cJSON_IsString(audio_url) || audio_url->valuestring[0] == '\0') {
@@ -811,7 +823,8 @@ void Application::InitializeProtocol() {
 
             Schedule([this, url = std::string(audio_url->valuestring),
                       subtitles = std::move(subtitles)]() mutable {
-                StartNotification(std::move(url), std::move(subtitles));
+                if (!local_control_)
+                    StartNotification(std::move(url), std::move(subtitles));
             });
         } else if (strcmp(type->valuestring, "tts") == 0) {
             auto state = cJSON_GetObjectItem(root, "state");
@@ -820,11 +833,15 @@ void Application::InitializeProtocol() {
             }
             if (strcmp(state->valuestring, "start") == 0) {
                 Schedule([this]() {
+                    if (suppress_cloud_reply_)
+                        return;
                     aborted_ = false;
                     SetDeviceState(kDeviceStateSpeaking);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 Schedule([this]() {
+                    if (suppress_cloud_reply_)
+                        return;
                     if (GetDeviceState() == kDeviceStateSpeaking) {
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
@@ -853,7 +870,37 @@ void Application::InitializeProtocol() {
             auto text = cJSON_GetObjectItem(root, "text");
             if (cJSON_IsString(text)) {
                 std::string message(text->valuestring);
-                const bool exit_command = IsVoiceExitCommand(message);
+                auto normalized = NormalizeVoiceText(message);
+                const bool exit_command = IsVoiceExitCommand(normalized);
+                auto state = GetDeviceState();
+                if (!exit_command &&
+                    (state == kDeviceStateListening || state == kDeviceStateSpeaking)) {
+                    auto action = Board::GetInstance().MatchVoiceControl(normalized, message);
+                    if (action) {
+                        if (local_control_.exchange(true))
+                            return;
+                        ESP_LOGI(TAG, "Local voice control: %s", message.c_str());
+                        suppress_cloud_reply_ = true;
+                        Schedule([this, action = std::move(action)] {
+                            auto state = GetDeviceState();
+                            if (state != kDeviceStateListening && state != kDeviceStateSpeaking) {
+                                local_control_ = false;
+                                return;
+                            }
+                            pending_listening_start_ = false;
+                            audio_service_.EnableVoiceProcessing(false);
+                            audio_service_.EnableWakeWordDetection(false);
+                            audio_service_.ResetDecoder();
+                            if (protocol_ && protocol_->IsAudioChannelOpened()) {
+                                if (state == kDeviceStateListening)
+                                    protocol_->SendStopListening();
+                                protocol_->SendAbortSpeaking(kAbortReasonNone);
+                            }
+                            action();
+                        });
+                        return;
+                    }
+                }
                 std::vector<TextGlyph> glyphs;
                 uint8_t bpp = 0;
                 if (!TextGlyphPayload::Parse(root, glyphs, bpp)) {
@@ -985,6 +1032,8 @@ void Application::RequestAiSessionExit(const char* reason) {
 }
 
 void Application::HandleToggleChatEvent() {
+    if (local_control_)
+        return;
     auto state = GetDeviceState();
 
     if (state == kDeviceStateNotifying) {
@@ -1049,6 +1098,8 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
 }
 
 void Application::HandleStartListeningEvent() {
+    if (local_control_)
+        return;
     auto state = GetDeviceState();
 
     if (state == kDeviceStateNotifying) {
@@ -1085,6 +1136,8 @@ void Application::HandleStartListeningEvent() {
 }
 
 void Application::HandleStopListeningEvent() {
+    if (local_control_)
+        return;
     auto state = GetDeviceState();
 
     if (state == kDeviceStateNotifying) {
@@ -1101,7 +1154,19 @@ void Application::HandleStopListeningEvent() {
     }
 }
 
+void Application::FinishVoiceControl() {
+    // Keep ignoring late cloud replies until a fresh channel opens.
+    if (protocol_ && protocol_->IsAudioChannelOpened())
+        protocol_->CloseAudioChannel();
+    local_control_ = false;
+    auto state = GetDeviceState();
+    if (state == kDeviceStateListening || state == kDeviceStateSpeaking)
+        SetDeviceState(kDeviceStateIdle);
+}
+
 void Application::HandleExitAiSessionEvent() {
+    if (local_control_)
+        return;
     const DeviceState state = GetDeviceState();
     if (state != kDeviceStateListening && state != kDeviceStateSpeaking &&
         state != kDeviceStateNotifying) {
@@ -1130,6 +1195,8 @@ void Application::HandleExitAiSessionEvent() {
 }
 
 void Application::HandleWakeWordDetectedEvent() {
+    if (local_control_)
+        return;
     if (!protocol_) {
         return;
     }

@@ -28,6 +28,8 @@ public:
     ~SmartSpeakerAudioCodec() override;
 
     void Start() override;
+    void SetOutputVolume(int volume) override;
+    void PlayConfirmation();
 
     /**
      * Allow or block the physical I2S TX path.
@@ -46,6 +48,7 @@ protected:
     void EnableOutput(bool enable) override;
 
 private:
+    std::atomic<int> gain_q16_{0};
     void CreateTxChannel();
     void CreateRxChannel();
 

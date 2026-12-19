@@ -4,6 +4,7 @@
 #include <esp_err.h>
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <freertos/task.h>
 
 #include <algorithm>
 #include <cinttypes>
@@ -12,6 +13,20 @@
 #include <cstring>
 
 #include "config.h"
+#include "settings.h"
+
+extern const uint8_t speaker_ok_start[] asm("_binary_speaker_ok_pcm_start");
+extern const uint8_t speaker_ok_end[] asm("_binary_speaker_ok_pcm_end");
+
+namespace {
+int GainQ16(int percent) {
+    // Same fixed headroom and local range as WROOM audio_vol.h.
+    if (percent == 0)
+        return 0;
+    const float db = -24.0f - 32.0f * (1.0f - percent / 100.0f);
+    return static_cast<int>(std::lround(65536.0f * std::pow(10.0f, db / 20.0f)));
+}
+}  // namespace
 
 static const char* TAG = "S3Audio";
 
@@ -73,10 +88,36 @@ SmartSpeakerAudioCodec::~SmartSpeakerAudioCodec() {
 
 void SmartSpeakerAudioCodec::Start() {
     AudioCodec::Start();
+    // The previous square-law output_volume is not calibrated for this curve.
+    output_volume_ = std::clamp<int>(Settings("audio").GetInt("s3_trim_vol", 50), 0, 100);
+    gain_q16_.store(GainQ16(output_volume_));
     ESP_LOGI(TAG,
              "[S3音频] 音频编解码器已启动：AI TTS 将经 PCM5102 输出，"
              "当前输出音量=%d",
              output_volume_);
+}
+
+void SmartSpeakerAudioCodec::SetOutputVolume(int volume) {
+    output_volume_ = std::clamp(volume, 0, 100);
+    gain_q16_.store(GainQ16(output_volume_));
+    Settings("audio", true).SetInt("s3_trim_vol", output_volume_);
+    ESP_LOGI(TAG, "S3 volume=%d%%", output_volume_);
+}
+
+// Called only on the control worker, after cloud playback has been stopped.
+void SmartSpeakerAudioCodec::PlayConfirmation() {
+    EnableOutput(true);
+    int16_t chunk[480];
+    for (auto p = speaker_ok_start; p < speaker_ok_end;) {
+        size_t bytes = std::min<size_t>(speaker_ok_end - p, sizeof(chunk));
+        memcpy(chunk, p, bytes);
+        int n = bytes / sizeof(int16_t);
+        if (Write(chunk, n) != n)
+            return;
+        p += bytes;
+    }
+    // Let the last DMA descriptors finish before Idle triggers RELEASE.
+    vTaskDelay(pdMS_TO_TICKS(80));
 }
 
 void SmartSpeakerAudioCodec::CreateTxChannel() {
@@ -215,8 +256,7 @@ int SmartSpeakerAudioCodec::Write(const int16_t* data, int samples) {
     constexpr int kBytesPerInputSample = 2 * sizeof(int16_t);  // L + R
     tx_buffer_.resize(static_cast<size_t>(samples) * 2);
 
-    const double volume = static_cast<double>(output_volume_) / 100.0;
-    const int64_t volume_factor = static_cast<int64_t>(volume * volume * 65536.0);
+    const int64_t volume_factor = gain_q16_.load();
 
     for (int i = 0; i < samples; ++i) {
         int64_t value = static_cast<int64_t>(data[i]) * volume_factor / 65536;

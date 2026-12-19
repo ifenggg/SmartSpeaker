@@ -6,6 +6,10 @@
 #include "s3_audio_link.h"
 #include "smart_speaker_audio_codec.h"
 #include "smart_speaker_audio_test.h"
+#include "voice_control.h"
+
+#include <algorithm>
+#include <string_view>
 
 #include <ssid_manager.h>
 
@@ -62,7 +66,70 @@ public:
 
     void OnAudioOutputIdle() override { S3AudioLink::GetInstance().OnAudioOutputIdle(); }
 
+    std::function<void()> MatchVoiceControl(const std::string& text,
+                                            const std::string& raw) override {
+        if (raw.find('?') != std::string::npos || raw.find("？") != std::string::npos)
+            return {};
+        auto command = ParseVoiceControl(text);
+        if (!command.name)
+            return {};
+        if (command.percent >= 0) {
+            // A sign or a decimal separator would otherwise disappear during normalization.
+            if (raw.find('-') != std::string::npos || raw.find("负") != std::string::npos)
+                return {};
+            for (size_t i = 1; i + 1 < raw.size(); ++i) {
+                if (raw[i] == '.' && raw[i + 1] >= '0' && raw[i + 1] <= '9')
+                    return {};
+            }
+        }
+        return [this, command] {
+            control_ = command;
+            if (xTaskCreate(ControlTask, "speaker_ctrl", 6144, this, 4, nullptr) != pdPASS) {
+                ESP_LOGE(TAG, "Cannot start control task");
+                Application::GetInstance().FinishVoiceControl();
+            }
+        };
+    }
+
 private:
+    VoiceControl control_{};
+
+    static void ControlTask(void* ctx) {
+        static_cast<SmartSpeakerS3Board*>(ctx)->RunControl();
+        vTaskDelete(nullptr);
+    }
+
+    void RunControl() {
+        auto& link = S3AudioLink::GetInstance();
+        // A short utterance may arrive before the initial OWNER handshake finishes.
+        for (int i = 0; i < 100 && link.GetOwner() != S3AudioLink::Owner::S3; ++i)
+            vTaskDelay(pdMS_TO_TICKS(20));
+        const auto command = control_;
+        const std::string_view name(command.name);
+        int target = -1;
+        if (link.ExecuteControl(command)) {
+            const int current = codec_.output_volume();
+            if (name == "VOL_SET")
+                target = command.percent;
+            if (name == "VOL_UP")
+                target = std::min(100, current + 10);
+            if (name == "VOL_DOWN")
+                target = std::max(0, current - 10);
+            // Confirm at the old level before muting, or at the new level when unmuting.
+            if (target > 0)
+                codec_.SetOutputVolume(target);
+            if (link.GetOwner() == S3AudioLink::Owner::S3)
+                codec_.PlayConfirmation();
+        } else {
+            ESP_LOGW(TAG, "Control not acknowledged: %s", command.name);
+        }
+        Application::GetInstance().Schedule([this, target] {
+            if (target == 0)
+                codec_.SetOutputVolume(0);
+            Application::GetInstance().FinishVoiceControl();
+        });
+    }
+
     void EnsureDefaultWifi() {
         auto& ssid_manager = SsidManager::GetInstance();
         if (!ssid_manager.GetSsidList().empty()) {

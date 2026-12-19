@@ -8,6 +8,7 @@
 #include "driver/uart.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "voice_control.h"
 
 class SmartSpeakerAudioCodec;
 
@@ -63,6 +64,8 @@ public:
 
     /** Queue an asynchronous REQ:S3.  Returns false when a switch is busy. */
     bool RequestOwnership();
+    // Only the board control worker waits for a reply, never the UART or AI task.
+    bool ExecuteControl(VoiceControl command);
 
     /** Hooks called by the board from Application state changes. */
     void OnAudioOutputRequested();
@@ -84,6 +87,8 @@ private:
     void HandleReleaseRequest();
     void MaybeRequestPendingOwnership();
     void ProcessLine(char* line);
+    void PollControl();
+    bool ProcessControlReply(const char* line);
     void HandlePrepare(const char* seq);
     void HandleStart(const char* seq);
     void HandleStop(const char* seq);
@@ -103,6 +108,19 @@ private:
     SmartSpeakerAudioCodec* codec_ = nullptr;
     S3AudioLinkConfig config_;
     QueueHandle_t command_queue_ = nullptr;
+    struct ControlRequest {
+        VoiceControl command;
+        uint32_t seq;
+        uint32_t started;
+    };
+    struct ControlResult {
+        uint32_t seq;
+        bool ok;
+    };
+    QueueHandle_t controls_ = nullptr;
+    QueueHandle_t results_ = nullptr;
+    uint32_t control_counter_ = 0;
+    ControlRequest pending_control_{};
     TaskHandle_t task_handle_ = nullptr;
     std::atomic<bool> initialized_{false};
 

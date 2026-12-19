@@ -2,6 +2,14 @@
 
 本目录是 `xiaozhi-esp32` v2.6.0 中的自定义板级实现，对应新版音箱的 ESP32-S3-WROOM-1-N16R8 副主控。目标是保留官方 Wi-Fi / 配网 / 激活 / 唤醒词 / AFE / ASR / LLM / TTS / AudioService 完整链路，同时接入本项目真实的 PCM5102 和 INMP441。
 
+## 双主控语音控制
+
+配套 WROOM 实现与完整串口协议见 [WROOM 开发提示词](WROOM_CTRL_PROMPT.md)。旧 WROOM 固件不会应答 CTRL，命令会超时退出。控制依赖服务端先发送 STT，按中文短句和歌曲请求前缀匹配，不做本地 ASR。匹配后中止云端回答，收到正确 ACK 才播放板载 24 kHz 单声道 PCM “好的”（本机 Huihui 语音合成，约 0.7 秒），再进入 Idle 归还。点歌只触发手机 PLAY，不搜索指定歌曲。未命中语句仍按普通云端对话处理。
+
+S3 首次使用新音量曲线从 50% 开始，独立持久化到 audio/s3_trim_vol，不继承旧平方曲线的 output_volume。0 为静音，1..100 使用 -24 dB 固定衰减和 32 dB 调节范围，50% 对应约 -40 dB。相对语音指令两端分别加减 10 个百分点，绝对设置使用同一百分比。静音指令在确认音结束后生效，已静音时无可听确认，调高恢复。该板不注册仅改 S3 的 MCP 音量工具。实际响度需在硬件上标定。
+
+主机回归可在本目录运行 `g++ -std=c++20 voice_control.cc tests/voice_control_test.cc -o voice_control_test`，再运行生成的程序。
+
 ## 1. 硬件
 
 | 功能 | S3 GPIO | 说明 |

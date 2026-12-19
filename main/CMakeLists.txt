@@ -1206,6 +1206,9 @@ endif()
 # Optional Smart Speaker bring-up voice.  The asset is only embedded when the
 # debug option is enabled, so the production firmware does not carry it.
 set(SMART_SPEAKER_EMBED_FILES)
+if(CONFIG_BOARD_TYPE_SMART_SPEAKER_S3)
+    list(APPEND SMART_SPEAKER_EMBED_FILES "boards/smart-speaker-s3/speaker_ok.pcm")
+endif()
 if(CONFIG_SMART_SPEAKER_AUDIO_TEST)
     list(APPEND SMART_SPEAKER_EMBED_FILES "assets/s3_test_24k.pcm")
 endif()

@@ -57,6 +57,8 @@ void McpServer::AddCommonTools() {
                 return board.GetDeviceStatusJson();
             });
 
+#if !CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+    // The dual-MCU board adjusts both outputs through acknowledged STT commands.
     AddTool("self.audio_speaker.set_volume",
             "Set the volume of the audio speaker. If the current volume is unknown, you must call "
             "`self.get_device_status` tool first and then call this tool.",
@@ -67,6 +69,7 @@ void McpServer::AddCommonTools() {
                 return true;
             });
 
+#endif
     auto backlight = board.GetBacklight();
     if (backlight) {
         AddTool("self.screen.set_brightness", "Set the brightness of the screen.",

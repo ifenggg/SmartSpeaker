@@ -93,6 +93,10 @@ public:
      */
     virtual void OnAudioOutputRequested() {}
     virtual void OnAudioOutputIdle() {}
+    // Optional STT interception. Return a main-task action, or empty for normal chat.
+    virtual std::function<void()> MatchVoiceControl(const std::string&, const std::string&) {
+        return {};
+    }
 
     virtual bool GetBatteryLevel(int &level, bool& charging, bool& discharging);
     virtual std::string GetSystemInfoJson();
