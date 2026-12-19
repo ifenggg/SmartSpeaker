@@ -69,8 +69,8 @@ esp_err_t rmt_new_led_strip_encoder(const led_strip_encoder_config_t *config, rm
 
 void leds_init(void);                                   /* 上电初始化（不点亮，默认颜色 50,50,50 已保存） */
 void leds_deinit(void);                                 /* 反初始化（释放 RMT，仅调试/休眠用） */
-void leds_on(void);                                     /* 开（调度级）：恢复保存的 RGB 并点亮 */
-void leds_off(void);                                    /* 关（调度级）：只熄灭，保存的 RGB 保留 */
+bool leds_on(void);                                     /* 开（调度级）：恢复保存的 RGB 并点亮 */
+bool leds_off(void);                                    /* 关（调度级）：只熄灭，保存的 RGB 保留 */
 void leds_reon(void);                                   /* 兼容旧命令名：等价 leds_on() */
 void update_led(uint32_t red, uint32_t green, uint32_t blue);   /* 直接刷新颜色（内部有开关/使能保护） */
 void leds_mo1(void);                                    /* 灯效1：流动彩虹（仅设置灯效，不做开关判断） */
@@ -105,6 +105,8 @@ void leds_get_rgb(uint32_t *r, uint32_t *g, uint32_t *b);   /* 当前保存的�
  * @note  系数在"发送灯珠数据前"乘到像素上，**不改变保存的 RGB**，
  *        所以串口屏三色条显示的仍是用户设定的颜色；灯效也一并变暗。
  */
+uint8_t leds_get_brightness(void);
+bool leds_set_brightness(uint8_t percent);
 void leds_set_dim_permille(uint16_t permille);
 
 /**

@@ -13,6 +13,7 @@
  *        且 ledon/ledoff 只走 leds_on()/leds_off()（调度级），不再碰初始化函数。
  */
 #include "esp_check.h"
+#include "sys/lock.h"
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>       /* sinf：呼吸灯的正弦亮度包络 */
@@ -45,7 +46,7 @@ static rmt_encoder_handle_t led_encoder = NULL;
 static TaskHandle_t s_led_mode_task = NULL;
 
 static void led_mode(void *arg);
-static void led_strip_show(void);
+static bool led_strip_show(void);
 
 /* =====================================================================
  * 三色滚动条：串口屏发来的 "R<0-255>" / "G<0-255>" / "B<0-255>"
@@ -273,21 +274,19 @@ void led_strip_hsv2rgb(uint32_t h, uint32_t s, uint32_t v, uint32_t *r, uint32_t
 /* =====================================================================
  * 底层：真正往灯带发一帧（不做开关判定，调用者必须已经确认通道已使能）
  * ===================================================================== */
-static void led_strip_show(void)
-{
-    if (!s_leds_ready || led_chan == NULL || led_encoder == NULL) {
-        return;
-    }
+/* UI、音源和动画任务共享像素及 RMT 发送缓冲，锁覆盖整帧。 */
+static _lock_t s_frame_lock;
+static uint8_t s_brightness = 100;
+static bool update_locked(uint32_t red, uint32_t green, uint32_t blue);
 
-    /* 亮度系数：把"原始像素"缩放后发送（led_strip_pixels 保持不变，
-     * 因此保存的 RGB 与屏幕三色条不受睡眠减弱影响） */
-    if (s_dim_permille != LED_DIM_FULL_PERMILLE) {
-        for (size_t i = 0; i < sizeof(led_strip_pixels); i++) {
-            led_strip_tx[i] = (uint8_t)(((uint32_t)led_strip_pixels[i] * s_dim_permille)
-                                        / LED_DIM_FULL_PERMILLE);
-        }
-    } else {
-        memcpy(led_strip_tx, led_strip_pixels, sizeof(led_strip_tx));
+static bool led_strip_show(void)
+{
+    if (!s_leds_ready || !led_chan || !led_encoder) return false;
+
+    /* 仅缩放发送副本，保留原始 RGB 和动画帧。 */
+    uint32_t scale = s_brightness * s_dim_permille;
+    for (size_t i = 0; i < sizeof(led_strip_pixels); i++) {
+        led_strip_tx[i] = led_strip_pixels[i] * scale / (100u * LED_DIM_FULL_PERMILLE);
     }
 
     rmt_transmit_config_t tx_config = {
@@ -298,26 +297,35 @@ static void led_strip_show(void)
      * 注意：本函数会被彩虹灯效以 50ms 周期调用，禁止打印日志刷屏。 */
     esp_err_t err = rmt_transmit(led_chan, led_encoder, led_strip_tx,
                                  sizeof(led_strip_tx), &tx_config);
-    if (err != ESP_OK) {
-        return;
-    }
-    rmt_tx_wait_all_done(led_chan, portMAX_DELAY);  //等待传输完成
+    return err == ESP_OK && rmt_tx_wait_all_done(led_chan, 100) == ESP_OK;
 }
 
-/* 亮度系数（千分比）：变化时立刻重发一帧，让"静态颜色"也能跟着变暗/变亮 */
+uint8_t leds_get_brightness(void)
+{
+    return s_brightness;
+}
+
+bool leds_set_brightness(uint8_t percent)
+{
+    if (percent > 100) return false;
+    _lock_acquire(&s_frame_lock);
+    uint8_t old = s_brightness;
+    s_brightness = percent;
+    bool ok = !s_leds_on || led_strip_show();
+    if (!ok) s_brightness = old;
+    _lock_release(&s_frame_lock);
+    return ok;
+}
+
 void leds_set_dim_permille(uint16_t permille)
 {
-    if (permille > LED_DIM_FULL_PERMILLE) {
-        permille = LED_DIM_FULL_PERMILLE;
+    if (permille > LED_DIM_FULL_PERMILLE) permille = LED_DIM_FULL_PERMILLE;
+    _lock_acquire(&s_frame_lock);
+    if (permille != s_dim_permille) {
+        s_dim_permille = permille;
+        if (s_leds_ready && s_leds_on) led_strip_show();
     }
-    if (permille == s_dim_permille) {
-        return;
-    }
-    s_dim_permille = permille;
-
-    if (s_leds_ready && s_leds_on) {
-        led_strip_show();
-    }
+    _lock_release(&s_frame_lock);
 }
 
 uint16_t leds_get_dim_permille(void)
@@ -359,6 +367,7 @@ void leds_init(void)
     ESP_ERROR_CHECK(rmt_enable(led_chan));
     ESP_LOGI(LTAG, "已使能 RMT 发送通道");
 
+    _lock_acquire(&s_frame_lock);
     s_leds_ready = true;
     s_leds_on = false;              /* 上电默认不点亮：等串口屏"灯带开关" */
     s_led_mode = LED_MODE_STATIC;
@@ -367,6 +376,7 @@ void leds_init(void)
     /* 上电先发一帧全 0，清掉灯带上电随机状态，保证"上电是灭的" */
     memset(led_strip_pixels, 0, sizeof(led_strip_pixels));
     led_strip_show();
+    _lock_release(&s_frame_lock);
 
     if (s_led_mode_task == NULL) {
         xTaskCreate(led_mode, "led_mode", 1024 * 2, NULL, tskIDLE_PRIORITY + 1, &s_led_mode_task);
@@ -378,52 +388,37 @@ void leds_init(void)
 }
 
 /* 开（调度级）：串口屏"灯带开关"打开走这里 */
-void leds_on(void)
+bool leds_on(void)
 {
-    if (!s_leds_ready) {
-        ESP_LOGW(LTAG, "灯带尚未初始化，无法开启");
-        return;
-    }
+    if (!s_leds_ready) return false;
+    _lock_acquire(&s_frame_lock);
     if (!s_leds_on) {
-        /* 顺序必须是"先使能通道，再发数据"：旧 leds_reon() 顺序颠倒，向已关闭
-         * 的通道发送触发断言复位，这就是"关灯后再开灯无响应"的直接原因。 */
         esp_err_t err = rmt_enable(led_chan);
-        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-            ESP_LOGE(LTAG, "使能 RMT 通道失败: %s", esp_err_to_name(err));
-            return;
-        }
-        s_leds_on = true;
+        s_leds_on = err == ESP_OK || err == ESP_ERR_INVALID_STATE;
     }
-
-    if (s_led_mode == LED_MODE_STATIC) {
-        update_led(s_rgb[0], s_rgb[1], s_rgb[2]);   /* 恢复上次颜色 */
-    }
-    ESP_LOGI(LTAG, "灯带已开启（灯效=%u, R%lu G%lu B%lu）",
-             s_led_mode, s_rgb[0], s_rgb[1], s_rgb[2]);
+    bool ok = s_leds_on && (s_led_mode != LED_MODE_STATIC ||
+                            update_locked(s_rgb[0], s_rgb[1], s_rgb[2]));
+    _lock_release(&s_frame_lock);
+    return ok;
 }
 
-/* 关（调度级）：串口屏"灯带开关"关闭走这里 */
-void leds_off(void)
+bool leds_off(void)
 {
-    if (!s_leds_ready) {
-        return;
+    if (!s_leds_ready) return false;
+    _lock_acquire(&s_frame_lock);
+    bool ok = true;
+    if (s_leds_on) {
+        ok = update_locked(0, 0, 0);
+        if (ok) {
+            esp_err_t err = rmt_disable(led_chan);
+            ok = err == ESP_OK || err == ESP_ERR_INVALID_STATE;
+            if (ok) s_leds_on = false;
+        }
     }
-    if (!s_leds_on) {
-        ESP_LOGI(LTAG, "灯带本来就是关闭状态，忽略");
-        return;
-    }
-
-    update_led(0, 0, 0);        /* 关闭通道前先熄灭（此时通道还是使能的） */
-    s_leds_on = false;
-
-    esp_err_t err = rmt_disable(led_chan);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGE(LTAG, "关闭 RMT 通道失败: %s", esp_err_to_name(err));
-    }
-    ESP_LOGI(LTAG, "灯带已关闭");
+    _lock_release(&s_frame_lock);
+    return ok;
 }
 
-/* 兼容旧命令名（ledreon） */
 void leds_reon(void)
 {
     leds_on();
@@ -475,9 +470,14 @@ void leds_deinit(void)
 /* 直接刷新颜色：内部带"已初始化 + 已开灯"双重守卫，绝不会操作已关闭的通道 */
 void update_led(uint32_t red, uint32_t green, uint32_t blue)
 {
-    if (!s_leds_ready || !s_leds_on) {
-        return;
-    }
+    _lock_acquire(&s_frame_lock);
+    update_locked(red, green, blue);
+    _lock_release(&s_frame_lock);
+}
+
+static bool update_locked(uint32_t red, uint32_t green, uint32_t blue)
+{
+    if (!s_leds_ready || !s_leds_on) return false;
     if (red > 255)   red = 255;
     if (green > 255) green = 255;
     if (blue > 255)  blue = 255;
@@ -489,7 +489,7 @@ void update_led(uint32_t red, uint32_t green, uint32_t blue)
         led_strip_pixels[i * 3 + 1] = (uint8_t)blue;
         led_strip_pixels[i * 3 + 2] = (uint8_t)red;
     }
-    led_strip_show();
+    return led_strip_show();
 }
 
 /* =====================================================================
@@ -540,13 +540,10 @@ static void led_mode(void *arg)
     const int HUE_STEP = 5;         // 色调步长（数值越小过渡越平滑）
 
     while (1) {
-        /* 关灯 / 未初始化：什么都不做（既不刷新也不报错） */
-        if (!s_leds_ready || !s_leds_on) {
-            vTaskDelay(pdMS_TO_TICKS(100));
-            continue;
-        }
-
-        if (s_led_mode == LED_MODE_RAINBOW) {
+        int delay_ms = 100;
+        _lock_acquire(&s_frame_lock);
+        uint8_t mode = s_leds_ready && s_leds_on ? s_led_mode : LED_MODE_STATIC;
+        if (mode == LED_MODE_RAINBOW) {
             for (int j = 0; j < EXAMPLE_LED_NUMBERS; j++) {
                 // 计算当前灯珠的色调（hue）；加入全局偏移量 start_rgb 实现流动效果
                 uint16_t hue = (j * 360 / EXAMPLE_LED_NUMBERS + start_rgb) % 360;
@@ -560,9 +557,9 @@ static void led_mode(void *arg)
             led_strip_show();
 
             start_rgb = (start_rgb + HUE_STEP) % 360;   // 偏移色调（让彩虹整体向前流动）
-            vTaskDelay(pdMS_TO_TICKS(FLOW_SPEED_MS));
+            delay_ms = FLOW_SPEED_MS;
         }
-        else if (s_led_mode == LED_MODE_BREATH) {
+        else if (mode == LED_MODE_BREATH) {
             /* 柔和呼吸灯：R→G→B 依次，每个颜色做一次"渐亮 + 渐暗"。
              * 亮度 = 正弦包络（0 → LED_BREATH_MAX → 0），峰值刻意低于彩虹的 100%，
              * 避免夜间刺眼；正弦包络比三角波更柔和、无折点。 */
@@ -588,12 +585,10 @@ static void led_mode(void *arg)
                 led_strip_pixels[j * 3 + 2] = (uint8_t)red;
             }
             led_strip_show();
-            vTaskDelay(pdMS_TO_TICKS(LED_BREATH_STEP_MS));
+            delay_ms = LED_BREATH_STEP_MS;
         }
-        else {
-            /* 静态颜色：无需本任务刷新（改颜色时由 leds_set_color() 直接刷新） */
-            vTaskDelay(pdMS_TO_TICKS(100));
-        }
+        _lock_release(&s_frame_lock);
+        vTaskDelay(pdMS_TO_TICKS(delay_ms));
     }
 }
 

@@ -32,6 +32,8 @@ void audio_source_init(void);
  * 用户自己暂停/恢复/断开后，不再替用户覆盖状态。
  */
 void audio_source_on_bt_user_control(void);
+void audio_source_on_bt_started(void);
+void audio_source_on_bt_playback(bool playing);
 
 /* ------------------------- WROOM 侧功放请求 ------------------------- */
 void audio_source_wroom_amp_set_power(bool on);

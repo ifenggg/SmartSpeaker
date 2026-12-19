@@ -185,16 +185,30 @@ void bt_vo(void)
     audio_vol_set((uint8_t)vo);
     ESP_LOGI("bt", "串口屏音量设置为: %d (总衰减 %.1fdB)", vo, (double)audio_vol_get_db());
 }
+/* 与元数据/通知的事务标签 0..4 分开；按下失败时不发送孤立释放。 */
+bool bt_avrcp_skip_remote(bool next)
+{
+    if (!bt_media_ready()) return false;
+    uint8_t key = next ? ESP_AVRC_PT_CMD_FORWARD : ESP_AVRC_PT_CMD_BACKWARD;
+    uint8_t label = next ? 5 : 7;
+    esp_err_t err = esp_avrc_ct_send_passthrough_cmd(label, key, ESP_AVRC_PT_CMD_STATE_PRESSED);
+    if (err == ESP_OK) {
+        err = esp_avrc_ct_send_passthrough_cmd(label + 1, key, ESP_AVRC_PT_CMD_STATE_RELEASED);
+    }
+    if (err != ESP_OK) ESP_LOGW("bt", "AVRCP 切歌失败: %s", esp_err_to_name(err));
+    return err == ESP_OK;
+}
+
 void bt_ne(void)
 {
-    ESP_LOGI("bt","下一首");
-    /* 通过 AVRCP 把"下一曲"透传给手机（事务标签 2，与暂停/播放的 0/1 区分开） */
-    esp_avrc_ct_send_passthrough_cmd(2, ESP_AVRC_PT_CMD_FORWARD, ESP_AVRC_PT_CMD_STATE_PRESSED);
+    audio_source_on_bt_user_control();
+    bt_avrcp_skip_remote(true);
 }
+
 void bt_la(void)
 {
-    ESP_LOGI("bt","上一首");
-    esp_avrc_ct_send_passthrough_cmd(3, ESP_AVRC_PT_CMD_BACKWARD, ESP_AVRC_PT_CMD_STATE_PRESSED);
+    audio_source_on_bt_user_control();
+    bt_avrcp_skip_remote(false);
 }
 /* 静音/开声：静音前记住当前音量，开声时恢复到该音量（而不是一律恢复到最大） */
 static uint8_t s_vol_before_mute = AUDIO_VOL_DEFAULT;

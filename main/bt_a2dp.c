@@ -215,6 +215,7 @@ void bt_app_shutdown(void)
         return;
     }
     s_bt_a2dp_on = false;
+    bt_media_reset();
     audio_source_on_bt_user_control();   /* 用户关闭蓝牙：取消 AI 暂停后的自动恢复意图 */
 
     /* 先让对端暂停播放。**只在真的连着时才发**：没连的时候发会得到 BTC 的

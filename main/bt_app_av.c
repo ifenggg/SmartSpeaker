@@ -90,7 +90,8 @@ static uint32_t s_pkt_cnt = 0;               //计数音频包
 static uint32_t pos = 0;        //实时播放进度
 uint32_t total_pos = 1;             //歌曲总时长（赋初值，避免除以零引起系统复位）
 static uint8_t  s_progress = 0;     //播放进度百分比（0-100），供串口屏切页后补发
-static esp_a2d_audio_state_t s_audio_state = ESP_A2D_AUDIO_STATE_STOPPED;
+static volatile bool s_ct_connected;
+static volatile esp_a2d_audio_state_t s_audio_state = ESP_A2D_AUDIO_STATE_STOPPED;
                                              //音频流数据路径状态
 static const char *s_a2d_conn_state_str[] = {"已断开连接","正在连接","已连接","正在断开连接"};
                                              //连接状态字符串
@@ -172,6 +173,11 @@ static void bt_av_notify_evt_handler(uint8_t event_id, esp_avrc_rn_param_t *even
     //曲目播放状态更改
     case ESP_AVRC_RN_PLAY_STATUS_CHANGE:
         ESP_LOGI(BT_AV_TAG, "播放状态变化: 0x%x", event_parameter->playback);
+        if (event_parameter->playback == ESP_AVRC_PLAYBACK_PLAYING ||
+            event_parameter->playback == ESP_AVRC_PLAYBACK_PAUSED ||
+            event_parameter->playback == ESP_AVRC_PLAYBACK_STOPPED) {
+            audio_source_on_bt_playback(event_parameter->playback == ESP_AVRC_PLAYBACK_PLAYING);
+        }
         bt_av_playback_changed();
         break;
     //曲目播放进度更改
@@ -263,6 +269,17 @@ void bt_i2s_driver_uninstall(void)
 
 /* ============================ 状态查询（供串口屏） ============================ */
 
+bool bt_media_ready(void)
+{
+    return bt_con_flag && s_ct_connected;
+}
+
+void bt_media_reset(void)
+{
+    s_ct_connected = false;
+    s_audio_state = ESP_A2D_AUDIO_STATE_STOPPED;
+}
+
 bool bt_a2d_is_playing(void)
 {
     return (s_audio_state == ESP_A2D_AUDIO_STATE_STARTED);
@@ -342,6 +359,8 @@ static void bt_av_hdl_a2d_evt(uint16_t event, void *p_param)
             s_a2d_conn_state_str[a2d->conn_stat.state], bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
         //断开连接
         if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
+            bt_con_flag = 0;
+            s_audio_state = ESP_A2D_AUDIO_STATE_STOPPED;
             audio_source_on_bt_user_control();   // 断开连接后不再自动恢复蓝牙播放
             esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);  //设置蓝牙为可连接和可发现模式
             if(ui_get_page() == UI_PAGE_BT)
@@ -355,7 +374,6 @@ static void bt_av_hdl_a2d_evt(uint16_t event, void *p_param)
             bt_i2s_task_shut_down();
             bt_i2s_driver_uninstall();  //卸载iis驱动器和相关任务
             audio_source_wroom_amp_set_power(false);   // 蓝牙断开 → 关断功放
-            bt_con_flag = 0;        // 【修复】断开后清零连接标志，否则后续"关蓝牙"会重复反初始化 I2S
         } 
         //连接成功
         else if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED){   
@@ -387,7 +405,7 @@ static void bt_av_hdl_a2d_evt(uint16_t event, void *p_param)
         //音频开始，重置音频包计数器
         if (ESP_A2D_AUDIO_STATE_STARTED == a2d->audio_stat.state) {
             s_pkt_cnt = 0;
-            audio_source_on_bt_user_control();   // 手机/用户重新开始播放 → 取消自动恢复意图
+            audio_source_on_bt_started();
             audio_source_wroom_amp_set_power(true);            // 音频开始 → 唤醒功放
             audio_source_wroom_amp_set_mute(audio_vol_get() == 0);    // 音量联动：本机音量=0→静音
         } else {
@@ -510,6 +528,8 @@ static void bt_av_hdl_avrc_ct_evt(uint16_t event, void *p_param)
         ESP_LOGI(BT_RC_CT_TAG, "AVRC连接状态: %d, [%02x:%02x:%02x:%02x:%02x:%02x]",
                  rc->conn_stat.connected, bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
 
+        s_ct_connected = rc->conn_stat.connected;
+        if (!s_ct_connected) audio_source_on_bt_user_control();
         if (rc->conn_stat.connected) {
             /* 手机建立了 AVRCP 连接 = 用户正在用音箱 → 算整机休眠活动 */
             power_note_activity(POWER_SRC_AVRCP);

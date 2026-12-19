@@ -39,6 +39,7 @@
 #include "bt_app_core.h"
 #include "bt_app_av.h"
 #include "audio_vol.h"
+#include "audio_source.h"
 #include "health.h"     /* 健康数据：health 页刷新、$GET,DATA 请求 / $END 停止、睡眠锁定解锁 */
 #include "power.h"      /* 整机休眠：有效指令计活动 + 唤醒后等外设恢复完成 */
 
@@ -788,7 +789,9 @@ void ui_push_bt_mute_switch(void)
         return;
     }
     /* n2.val：1=开=静音，0=关=开启声音（屏幕侧开关已二值化） */
-    uart_send("n2.val=%u", (audio_vol_get() == 0) ? TJC_SW_ON : TJC_SW_OFF);
+    s_mute_state = audio_vol_get() == 0;
+    s_mute_state_known = true;
+    uart_send("n2.val=%u", s_mute_state ? TJC_SW_ON : TJC_SW_OFF);
 }
 
 void ui_push_bt_volume(void)
@@ -805,6 +808,7 @@ void ui_push_bt_volume(void)
 void ui_sync_mute_switch(void)
 {
     bool now = (audio_vol_get() == 0);
+    audio_source_wroom_amp_set_mute(now);
 
     if (s_mute_state_known && now == s_mute_state) {
         return;     /* 静音状态没变，不重复发送 */
@@ -967,6 +971,7 @@ static void cmd_bt_mute(void)
 static void cmd_bt_unmute(void)
 {
     bt_noi();                   /* 恢复到静音前的音量 */
+    audio_source_wroom_amp_set_mute(false);
     ui_push_bt_volume();
     ESP_LOGI(TAG, "串口屏：开启声音");
 }

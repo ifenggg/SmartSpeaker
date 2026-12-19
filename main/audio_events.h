@@ -23,12 +23,25 @@ typedef enum {
     AUDIO_EVT_STOPPED,      /* 收到 STOPPED:S3,<seq> */
     AUDIO_EVT_ACK_WROOM,    /* 收到 ACK_OWNER:WROOM,<seq> */
     AUDIO_EVT_ACK_S3,       /* 收到 ACK_OWNER:S3,<seq> */
+    AUDIO_EVT_CTRL,
+    AUDIO_EVT_BT_STARTED,
+    AUDIO_EVT_BT_PLAYING,
+    AUDIO_EVT_BT_PAUSED,
     AUDIO_EVT_BT_USER_CONTROL, /* 蓝牙播放被用户/外部改变，取消 AI 暂停后的自动恢复 */
 } audio_evt_type_t;
 
 typedef struct {
     uint8_t type;           /* audio_evt_type_t */
-    char    seq[32];        /* 协议序号（Home 键/BT 事件为空） */
+    union {
+        char seq[32];       /* 所有权协议序号 */
+        struct {
+            uint32_t id;
+            char name[24];
+            char args[12];  /* 含前导逗号 */
+            uint8_t percent;
+            uint8_t bad_arg;
+        } ctrl;
+    };
     uint32_t ts_ms;         /* 事件产生时刻；用于忽略 AI 暂停前的陈旧 BT 事件 */
 } audio_evt_t;
 

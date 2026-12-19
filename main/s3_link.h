@@ -2,7 +2,8 @@
  * @file s3_link.h
  * @brief WROOM <-> S3 的 UART1 文本协议链路（非阻塞）。
  *
- * 当前协议的完整命令表：
+ * CTRL:<命令>,<独立序号>[,<百分比>] → CTRL_ACK / CTRL_ERR
+ * 所有权协议：
  *   S3  -> WROOM : REQ:S3,<seq>
  *   S3  -> WROOM : RELEASE:S3,<seq>（AI 进入 Idle 后主动释放音频）
  *   WROOM -> S3  : PREPARE:S3,<seq> / START:S3,<seq> / STOP:S3,<seq>
@@ -44,6 +45,8 @@ void s3_link_init(QueueHandle_t evt_queue);
  * @note  只允许发送协议表里的命令；参数用 printf 风格。
  */
 bool s3_link_send(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+void s3_link_flush_busy(void);
 
 /** @brief 读取收发统计。 */
 void s3_link_get_stats(s3_link_stats_t *out);

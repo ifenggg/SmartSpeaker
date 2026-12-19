@@ -50,6 +50,8 @@ extern uint8_t bt_con_flag;
  * @brief 当前是否正在播放（音频流处于 STARTED）
  */
 bool bt_a2d_is_playing(void);
+bool bt_media_ready(void);
+void bt_media_reset(void);
 
 /**
  * @brief 当前播放进度百分比（0-100），供串口屏切页后补发进度条数值
