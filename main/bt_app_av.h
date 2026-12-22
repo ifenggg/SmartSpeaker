@@ -44,6 +44,11 @@ void bt_app_rc_tg_cb(esp_avrc_tg_cb_event_t event, esp_avrc_tg_cb_param_t *param
 
 extern uint8_t write_data_sleep_flag;
 void bt_i2s_driver_uninstall(void);
+bool bt_prompt_active(void);
+/* pcm 为空时合成 340 ms 就绪双音。 */
+#define AI_READY_SAMPLES 5440u
+bool bt_prompt_write(const uint8_t *pcm, size_t bytes, uint32_t *position);
+void bt_prompt_end(void);
 extern uint8_t bt_con_flag;
 
 /**

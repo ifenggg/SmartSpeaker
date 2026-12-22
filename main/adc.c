@@ -4,7 +4,7 @@
  *
  * 方法（ESP-IDF v5.5.2 的 ADC oneshot + calibration API）：
  *   1. adc_oneshot_new_unit / adc_oneshot_config_channel：12 dB 衰减；
- *   2. adc_cali_create_scheme_line_fitting：ESP32 只支持 line fitting（eFuse 两点校准），
+ *   2. adc_cali_create_scheme_line_fitting：ESP32 只支持 line fitting，
  *      没有 curve fitting（那是 S2/S3/C3 才有的方案）；eFuse 未烧录时退回近似换算并告警；
  *   3. 每次测量连续读 32 个原始值，排序取中值（抗单次毛刺），再进 8 点滑动平均；
  *   4. adc_cali_raw_to_voltage 得到 ADC 引脚电压（分压节点），
@@ -30,6 +30,7 @@
 #include "esp_adc/adc_cali_scheme.h"
 
 #include "board_config.h"
+#include "ui.h"
 
 static const char *TAG = "battery";
 
@@ -63,7 +64,7 @@ static bool battery_calibration_init(void)
     };
     esp_err_t err = adc_cali_create_scheme_line_fitting(&cfg, &s_cali);
     if (err == ESP_OK) {
-        ESP_LOGI(TAG, "ADC 校准方案: line fitting（eFuse 两点校准）");
+        ESP_LOGI(TAG, "ADC 校准方案: line fitting");
         return true;
     }
     ESP_LOGW(TAG, "line fitting 校准不可用 (0x%x)，改用 3.1 V 满量程近似换算", err);
@@ -151,13 +152,15 @@ static uint8_t estimate_percent(int battery_mv)
     return (uint8_t)(((battery_mv - BAT_3S_EMPTY_MV) * 100) / (BAT_3S_FULL_MV - BAT_3S_EMPTY_MV));
 }
 
-static void battery_measure_once(void)
+static bool battery_measure_once(bool report, bool first)
 {
     int raw_min = 0, raw_max = 0, raw_median = 0;
     esp_err_t err = read_raw_block(&raw_min, &raw_max, &raw_median);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "ADC 读取失败: %s", esp_err_to_name(err));
-        return;
+        if (report) {
+            ESP_LOGE(TAG, "ADC 读取失败: %s", esp_err_to_name(err));
+        }
+        return false;
     }
 
     int filtered_raw = (int)(filter_push((float)raw_median) + 0.5f);
@@ -182,12 +185,13 @@ static void battery_measure_once(void)
         xSemaphoreGive(s_lock);
     }
 
-    ESP_LOGI(TAG,
-             "ADC1_CH0(GPIO%d) raw[min=%d max=%d med=%d filt=%d] 节点=%dmV 电池=%dmV (%.2fV) 估算=%u%% %s 校准=%s",
-             (int)BAT_ADC_GPIO, raw_min, raw_max, raw_median, filtered_raw,
-             node_mv, battery_mv, battery_mv / 1000.0f, (unsigned)percent,
-             "（线性估算，未按 3S 电池曲线标定）",
-             s_calibrated ? "eFuse" : "无(近似)");
+    ui_set_battery(percent);
+    if (!report && !first) {
+        return true;
+    }
+    ESP_LOGI(TAG, "电池=%dmV (%.3fV) 估算=%u%% GPIO%d=%dmV raw=%d %s",
+             battery_mv, battery_mv / 1000.0f, (unsigned)percent,
+             (int)BAT_ADC_GPIO, node_mv, filtered_raw, s_calibrated ? "线性校准" : "近似换算");
 
     if (node_mv > 2900) {
         ESP_LOGW(TAG, "分压节点 %d mV 接近 12 dB 衰减量程上限(约 3.1 V)，满电附近可能削顶", node_mv);
@@ -197,6 +201,7 @@ static void battery_measure_once(void)
     } else if (battery_mv <= BAT_3S_LOW_WARN_MV) {
         ESP_LOGW(TAG, "电池低电: %d mV（3S 约 %.2f V/节）", battery_mv, battery_mv / 3000.0f);
     }
+    return true;
 }
 
 static void battery_task(void *arg)
@@ -204,8 +209,17 @@ static void battery_task(void *arg)
     (void)arg;
     vTaskDelay(pdMS_TO_TICKS(BAT_ADC_FIRST_DELAY_MS));
 
+    const TickType_t interval = pdMS_TO_TICKS(60000);
+    TickType_t last_log = xTaskGetTickCount() - interval;
+    bool have_sample = false;
     for (;;) {
-        battery_measure_once();
+        TickType_t now = xTaskGetTickCount();
+        bool due = (TickType_t)(now - last_log) >= interval;
+        bool ok = battery_measure_once(due, !have_sample);
+        if (due || (ok && !have_sample)) {
+            last_log = now;
+        }
+        have_sample |= ok;
         vTaskDelay(pdMS_TO_TICKS(BAT_ADC_PERIOD_MS));
     }
 }

@@ -83,6 +83,7 @@ static bool       s_start_sent = false;
 static reply_t    s_waiting = REPLY_NONE;
 static char       s_seq[32] = {0};
 static char       s_s3_seq[32] = {0};
+static uint32_t   s_req_at_ms;
 static bool       s_boot_owner_wait = false;
 
 static uint32_t   s_deadline_ms = 0;
@@ -107,14 +108,14 @@ static atomic_uint s_user_changes;
 static unsigned s_resume_generation;
 static bool s_play_requested;
 static uint32_t s_skip_at;
-static unsigned s_skip_feedback;
+static bool s_skip_feedback;
 static bool s_skip_keep_paused;
-static bool s_pause_feedback;
 
 /* S3 正常每轮仅发一条。缓存不淘汰，满时拒绝新序号，避免旧帧再次执行。 */
 static struct {
     audio_evt_t event;
     const char *error;
+    int volume_pct;  /* -1 表示非音量命令，0 是有效静音值 */
 } s_history[8];
 static size_t s_history_count;
 
@@ -122,8 +123,7 @@ static void reset_controls(void)
 {
     s_play_requested = false;
     s_history_count = 0;
-    s_skip_feedback = 0;
-    s_pause_feedback = false;
+    s_skip_feedback = false;
 }
 
 /* S3 在 OWNER:S3 ACK 还没收完时就已进入 Idle，RELEASE 先到，等 ACK 完成后归还。 */
@@ -237,6 +237,80 @@ void audio_source_wroom_amp_power_off_delayed(uint32_t delay_ms)
 static uint32_t now_ms(void)
 {
     return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+/* 提示音由音源任务逐块输出。连接边沿只保留最新状态，避免快速重连时播旧消息。 */
+typedef enum { PROMPT_NONE, PROMPT_CONNECTED, PROMPT_DISCONNECTED, PROMPT_MISSING, PROMPT_AI_READY } prompt_t;
+static atomic_int s_connection_prompt;
+static atomic_bool s_missing_prompt;
+static prompt_t s_prompt;
+static bool s_ready_pending;
+static char s_ready_id[11];  /* 独立于音源及 CTRL 会话 */
+static uint32_t s_prompt_position;
+
+#define PROMPT_DATA(name) \
+    extern const uint8_t name##_start[] asm("_binary_" #name "_pcm_start"); \
+    extern const uint8_t name##_end[] asm("_binary_" #name "_pcm_end")
+PROMPT_DATA(bt_connected);
+PROMPT_DATA(bt_disconnected);
+PROMPT_DATA(bt_missing);
+
+void audio_source_bt_connection(bool connected)
+{
+    if (connected) atomic_store(&s_missing_prompt, false);
+    atomic_store(&s_connection_prompt, connected ? PROMPT_CONNECTED : PROMPT_DISCONNECTED);
+}
+
+void audio_source_bt_missing(void)
+{
+    atomic_store(&s_missing_prompt, true);
+}
+
+static void finish_prompt(void)
+{
+    if (!s_prompt) return;
+    bt_prompt_end();
+    s_prompt = PROMPT_NONE;
+    manager_set_wroom_amp_allowed(true);
+}
+
+static void pump_prompt(void)
+{
+    if (s_owner != OWNER_WROOM || (s_state != ST_IDLE && s_state != ST_W2W_WAIT_ACK)) return;
+    if ((s_prompt == PROMPT_CONNECTED || s_prompt == PROMPT_DISCONNECTED) &&
+        atomic_load(&s_connection_prompt)) finish_prompt();
+    if (!s_prompt) {
+        s_prompt = atomic_exchange(&s_connection_prompt, PROMPT_NONE);
+        if (!s_prompt && atomic_exchange(&s_missing_prompt, false) && !bt_con_flag)
+            s_prompt = PROMPT_MISSING;
+        if (!s_prompt && s_ready_pending) {
+            s_ready_pending = false;
+            s_prompt = PROMPT_AI_READY;
+        }
+        if (!s_prompt) return;
+        s_prompt_position = 0;
+        ESP_LOGI(TAG, "开始提示音：%s", s_prompt == PROMPT_CONNECTED ? "蓝牙已连接" :
+                 s_prompt == PROMPT_DISCONNECTED ? "蓝牙已断开" :
+                 s_prompt == PROMPT_AI_READY ? "小智就绪" : "蓝牙未连接");
+        /* 暂存期间的蓝牙功放请求，结束后按最新意图恢复。 */
+        manager_force_amp(true, false);
+    }
+
+    const uint8_t *start, *end;
+    switch (s_prompt) {
+    case PROMPT_AI_READY: start = end = NULL; break;
+    case PROMPT_CONNECTED: start = bt_connected_start; end = bt_connected_end; break;
+    case PROMPT_DISCONNECTED: start = bt_disconnected_start; end = bt_disconnected_end; break;
+    default: start = bt_missing_start; end = bt_missing_end; break;
+    }
+    size_t bytes = start ? (size_t)(end - start) : AI_READY_SAMPLES * 2;
+    if (!bt_prompt_write(start, bytes, &s_prompt_position)) {
+        ESP_LOGW(TAG, "提示音 I2S 写入失败");
+        finish_prompt();
+    } else if ((s_prompt_position >> 16) >= bytes / 2 + 1600) {
+        /* 末尾 100 ms 零样本排空 DMA，避免重复播放尾音。 */
+        finish_prompt();
+    }
 }
 
 static const char *owner_name(owner_t owner)
@@ -395,7 +469,6 @@ static void pause_bt_for_ai(void)
         return;
     }
 
-    s_pause_feedback = true;
     s_bt_paused_by_ai = true;
     s_bt_resume_allowed = true;
     s_bt_pause_at_ms = now_ms();
@@ -410,9 +483,13 @@ static void resume_bt_after_ai(void)
     s_bt_paused_by_ai = false;
     s_bt_resume_allowed = false;
     s_bt_pause_at_ms = 0;
-    if (!allowed || s_resume_generation != atomic_load(&s_user_changes)) return;
-    if (!bt_con_flag || (requested && !bt_media_ready())) {
+    if (!allowed) return;
+    if (!bt_media_ready()) {
         ESP_LOGW(TAG, "归还时媒体连接已断，取消 PLAY");
+        return;
+    }
+    if (s_resume_generation != atomic_load(&s_user_changes)) {
+        ESP_LOGI(TAG, "切回期间发生手动操作或连接变化，取消 PLAY");
         return;
     }
     if (bt_a2d_is_playing()) {
@@ -423,7 +500,7 @@ static void resume_bt_after_ai(void)
         ESP_LOGE(TAG, "AI 归还时 AVRCP PLAY 发送失败，蓝牙保持暂停");
         return;
     }
-    ESP_LOGI(TAG, "归还后已发送一次 AVRCP PLAY");
+    ESP_LOGI(TAG, "%s已发送一次 AVRCP PLAY", requested ? "语音播放：" : "自动恢复：");
 }
 
 /* =====================================================================
@@ -502,6 +579,8 @@ static void start_switch_to_wroom(const char *why)
  * ===================================================================== */
 static void start_switch_to_s3(const char *req_seq)
 {
+    if (s_play_requested) ESP_LOGW(TAG, "新会话取消上一轮延迟 PLAY");
+    finish_prompt();  /* S3 优先，不等待整段提示音 */
     reset_controls();
     s_boot_owner_wait = false;
     s_release_pending = false;
@@ -523,7 +602,7 @@ static void start_switch_to_s3(const char *req_seq)
     snprintf(s_s3_seq, sizeof(s_s3_seq), "%s", req_seq);
     s_start_sent = false;
 
-    ESP_LOGI(TAG, "发送 PREPARE:S3,%s 并等待 READY", s_seq);
+    ESP_LOGI(TAG, "发送 PREPARE:S3,%s，距 REQ %" PRIu32 " ms", s_seq, now_ms() - s_req_at_ms);
     s3_link_send("PREPARE:S3,%s", s_seq);
     begin_wait(REPLY_READY, s_seq, PROTO_READY_TIMEOUT_MS);
     s_state = ST_W2S_WAIT_READY;
@@ -661,8 +740,32 @@ static void handle_home_key(void)
     start_switch_to_wroom("Home 键");
 }
 
-static void handle_req_s3(const char *seq)
+static void handle_req_s3(const audio_evt_t *evt)
 {
+    const char *seq = evt->seq;
+    uint32_t age = now_ms() - evt->ts_ms;
+    if (age >= 2500) {
+        ESP_LOGW(TAG, "忽略过期 REQ:%s，排队 %" PRIu32 " ms", seq, age);
+        return;
+    }
+    if (!strcmp(seq, s_s3_seq)) {
+        if (s_state == ST_W2S_WAIT_READY) {
+            /* 不调用 begin_wait，保持原 deadline 和定时重试预算。 */
+            ESP_LOGI(TAG, "重复 REQ:%s，仅补发 PREPARE", seq);
+            s3_link_send("PREPARE:S3,%s", s_seq);
+            return;
+        }
+        if (s_state == ST_W2S_WAIT_ACTIVE || s_state == ST_W2S_WAIT_ACK ||
+            (s_state == ST_IDLE && s_owner == OWNER_S3 &&
+             evt->ts_ms - s_req_at_ms < S3_REQ_DUPLICATE_MS)) {
+            ESP_LOGI(TAG, "忽略重复 REQ:%s，保持 %s", seq, state_name(s_state));
+            return;
+        }
+    }
+    if (s_state == ST_IDLE || s_state == ST_W2W_WAIT_ACK) {
+        s_req_at_ms = evt->ts_ms;
+        ESP_LOGI(TAG, "REQ:%s 排队 %" PRIu32 " ms", seq, age);
+    }
     /* 上电等 ACK_OWNER:WROOM 期间收到 REQ:S3：立即放弃本次 WROOM 握手。
      * S3 的 REQ 超时较短，不能等 ACK 窗口结束再处理。 */
     if (s_state == ST_W2W_WAIT_ACK) {
@@ -721,41 +824,46 @@ static void handle_release_s3(const char *seq)
     start_switch_to_wroom("S3 空闲释放");
 }
 
-static void cancel_playback(void)
+static void cancel_playback(const char *reason)
 {
+    if (s_play_requested || s_bt_resume_allowed) {
+        ESP_LOGI(TAG, "取消%s PLAY：%s", s_play_requested ? "语音" : "自动恢复", reason);
+    }
     s_bt_paused_by_ai = false;
     s_bt_resume_allowed = false;
     s_play_requested = false;
     s_bt_pause_at_ms = 0;
-    s_skip_feedback = 0;
-    s_pause_feedback = false;
+    s_skip_feedback = false;
 }
 
 static void handle_bt_user_control(const audio_evt_t *evt)
 {
-    if (evt->type != AUDIO_EVT_BT_USER_CONTROL && s_bt_paused_by_ai && (int32_t)(evt->ts_ms - s_bt_pause_at_ms) < 0) return;
+    if (evt->type == AUDIO_EVT_BT_DISCONNECTED) {
+        cancel_playback("蓝牙断开或 AVRCP 不可用");
+        return;
+    }
+    if (evt->type == AUDIO_EVT_BT_USER_CONTROL) {
+        cancel_playback("用户或健康联动干预");
+        return;
+    }
+    if (s_bt_paused_by_ai && (int32_t)(evt->ts_ms - s_bt_pause_at_ms) < 0) return;
 
-    /* A2DP 与 AVRCP 各可能反馈一次切歌引起的启动。明确的屏幕操作和断连
-     * 始终优先，不能被过滤。手机通知没有来源标识，只在短窗口内匹配。 */
-    unsigned bit = evt->type == AUDIO_EVT_BT_STARTED ? 1 :
-                   evt->type == AUDIO_EVT_BT_PLAYING ? 2 : 0;
-    if ((s_skip_feedback & bit) && evt->ts_ms - s_skip_at < 800) {
-        s_skip_feedback &= ~bit;
-        if (s_skip_keep_paused && bt_media_ready()) {
+    /* 切歌时同一播放器可能重复报告 STARTED/PLAYING，不能按来源仅过滤一次。 */
+    if (s_skip_feedback && evt->ts_ms - s_skip_at < 800) {
+        if (evt->type != AUDIO_EVT_BT_PAUSED && s_skip_keep_paused && bt_media_ready()) {
             s_skip_keep_paused = false;
             if (!bt_avrcp_pause_remote()) ESP_LOGW(TAG, "切歌后恢复暂停失败");
         }
         return;
     }
     if (evt->type == AUDIO_EVT_BT_PAUSED) {
-        if (s_pause_feedback && evt->ts_ms - s_bt_pause_at_ms < 1000) {
-            s_pause_feedback = false;
-            return;
-        }
-        /* 原自动暂停本身会产生暂停通知，只有显式 PLAY 需要撤销。 */
-        if (!s_play_requested) return;
+        /* 自发 PAUSE 可迟到或同时产生 PAUSED/STOPPED。未经历重新播放时，
+         * 连续暂停通知不是新的用户操作。显式屏幕操作已在上面单独处理。 */
+        if (s_bt_paused_by_ai || !s_play_requested) return;
+        cancel_playback("手机报告暂停");
+        return;
     }
-    cancel_playback();
+    cancel_playback("手机已开始播放，无需重复发送");
 }
 
 static int adjust_percent(int value, const char *cmd, int percent)
@@ -766,7 +874,7 @@ static int adjust_percent(int value, const char *cmd, int percent)
 }
 
 /* 返回 NULL 表示已执行或登记成功。此处绝不切换音源。 */
-static const char *execute_control(const audio_evt_t *e)
+static const char *execute_control(const audio_evt_t *e, int *volume_pct)
 {
     const char *cmd = e->ctrl.name;
     bool volume = !strcmp(cmd, "VOL_SET") || !strcmp(cmd, "VOL_UP") || !strcmp(cmd, "VOL_DOWN");
@@ -782,7 +890,10 @@ static const char *execute_control(const audio_evt_t *e)
                                  cmd, e->ctrl.percent);
         if (pct == 0) bt_sli();
         else audio_vol_set((pct * AUDIO_VOL_MAX + 50) / 100);
-        audio_source_wroom_amp_set_mute(audio_vol_get() == 0);
+        uint8_t applied = audio_vol_get();
+        *volume_pct = (applied * 100 + AUDIO_VOL_MAX / 2) / AUDIO_VOL_MAX;
+        audio_source_wroom_amp_set_mute(applied == 0);
+        ESP_LOGI(TAG, "语音音量 %s 实际 %u/127 (%d%%)", cmd, (unsigned)applied, *volume_pct);
         ui_push_bt_volume();
         return NULL;
     }
@@ -798,15 +909,17 @@ static const char *execute_control(const audio_evt_t *e)
         return ok ? NULL : "FAILED";
     }
     if (!bt_media_ready()) {
-        cancel_playback();
+        if (play && !bt_con_flag) audio_source_bt_missing();
+        cancel_playback("蓝牙断开或 AVRCP 不可用");
         return "NO_BT";
     }
     if (skip) {
         bool paused = !bt_a2d_is_playing() && !s_play_requested && !s_bt_resume_allowed;
+        uint32_t sent_at = now_ms();
         if (!bt_avrcp_skip_remote(!strcmp(cmd, "NEXT"))) return "FAILED";
         s_skip_keep_paused = paused;
-        s_skip_at = now_ms();
-        s_skip_feedback = 3;
+        s_skip_at = sent_at;
+        s_skip_feedback = true;
         return NULL;
     }
     if (play) {
@@ -816,13 +929,14 @@ static const char *execute_control(const audio_evt_t *e)
         ESP_LOGI(TAG, "已登记切回 A 路后播放");
         return NULL;
     }
-    cancel_playback();
+    cancel_playback("语音暂停");
     if (bt_a2d_is_playing() && !bt_avrcp_pause_remote()) return "FAILED";
     return NULL;
 }
 
 static void handle_control(const audio_evt_t *e)
 {
+    int volume_pct = -1;
     const char *err = "NOT_OWNER";
     if (s_state == ST_IDLE && s_owner == OWNER_S3) {
         for (size_t i = 0; i < s_history_count; ++i) {
@@ -831,19 +945,23 @@ static void handle_control(const audio_evt_t *e)
             bool same = !strcmp(old->ctrl.name, e->ctrl.name) &&
                         !strcmp(old->ctrl.args, e->ctrl.args) &&
                         old->ctrl.bad_arg == e->ctrl.bad_arg;
+            volume_pct = s_history[i].volume_pct;
             err = same ? s_history[i].error : "BAD_ARG";
             goto reply;
         }
         err = "BUSY";
         if (s_history_count < sizeof(s_history) / sizeof(s_history[0])) {
             /* 不执行已超过 S3 等待窗口的积压命令。 */
-            if (now_ms() - e->ts_ms < 1800) err = execute_control(e);
+            if (now_ms() - e->ts_ms < 1800) err = execute_control(e, &volume_pct);
+            s_history[s_history_count].volume_pct = volume_pct;
             s_history[s_history_count].event = *e;
             s_history[s_history_count++].error = err;
         }
     }
 reply:
     if (err) s3_link_send("CTRL_ERR:%s,%" PRIu32 ",%s", e->ctrl.name, e->ctrl.id, err);
+    else if (S3_CTRL_VOLUME_ACK && volume_pct >= 0)
+        s3_link_send("CTRL_ACK:%s,%" PRIu32 ",%d", e->ctrl.name, e->ctrl.id, volume_pct);
     else s3_link_send("CTRL_ACK:%s,%" PRIu32, e->ctrl.name, e->ctrl.id);
 }
 
@@ -899,7 +1017,7 @@ static void on_tick(void)
             finish_wroom(false);
             break;
         case ST_W2W_WAIT_STOPPED:
-            if (s_play_requested) cancel_playback();
+            if (s_play_requested) cancel_playback("STOPPED 超时");
             ESP_LOGW(TAG, "等待 STOPPED 超时；强制切回 WROOM（MUX A）并重新声明音源");
             s_s3_active = false;
             s_start_sent = false;
@@ -931,10 +1049,18 @@ static void handle_event(const audio_evt_t *evt)
         handle_home_key();
         break;
     case AUDIO_EVT_REQ_S3:
-        handle_req_s3(evt->seq);
+        handle_req_s3(evt);
         break;
     case AUDIO_EVT_RELEASE_S3:
         handle_release_s3(evt->seq);
+        break;
+    case AUDIO_EVT_AI_READY:
+        if (strcmp(s_ready_id, evt->seq) != 0) {
+            /* 链路层已校验为最多 10 位的十进制数。 */
+            strlcpy(s_ready_id, evt->seq, sizeof(s_ready_id));
+            s_ready_pending = true;
+        }
+        s3_link_send("EVENT_ACK:AI_READY,%s", evt->seq);
         break;
     case AUDIO_EVT_CTRL:
         handle_control(evt);
@@ -942,6 +1068,7 @@ static void handle_event(const audio_evt_t *evt)
     case AUDIO_EVT_BT_PAUSED:
     case AUDIO_EVT_BT_PLAYING:
     case AUDIO_EVT_BT_STARTED:
+    case AUDIO_EVT_BT_DISCONNECTED:
     case AUDIO_EVT_BT_USER_CONTROL:
         handle_bt_user_control(evt);
         break;
@@ -969,6 +1096,12 @@ static void post_bt_event(audio_evt_type_t type)
     if (xQueueSend(s_evt_queue, &evt, 0) != pdTRUE) {
         ESP_LOGW(TAG, "BT 控制事件队列满，本次状态变化被丢弃");
     }
+}
+
+void audio_source_on_bt_disconnected(void)
+{
+    atomic_fetch_add(&s_user_changes, 1);
+    post_bt_event(AUDIO_EVT_BT_DISCONNECTED);
 }
 
 void audio_source_on_bt_user_control(void)
@@ -1008,13 +1141,13 @@ static void app_task(void *arg)
     }
 
     for (;;) {
-        uint32_t wait_ms = 50;
+        uint32_t wait_ms = s_prompt ? 0 : 50;
 
         if (s_state != ST_IDLE) {
             int32_t remaining = (int32_t)(s_deadline_ms - now_ms());
             if (remaining <= 0) {
                 wait_ms = 0;
-            } else if (remaining < 50) {
+            } else if (remaining < (int32_t)wait_ms) {
                 wait_ms = (uint32_t)remaining;
             }
         }
@@ -1029,6 +1162,7 @@ static void app_task(void *arg)
         }
         s3_link_flush_busy();
         on_tick();
+        pump_prompt();
     }
 }
 

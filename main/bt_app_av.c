@@ -20,6 +20,8 @@
 #include "freertos/task.h"
 
 #include "driver/i2s_std.h"
+#include <stdatomic.h>
+#include <math.h>
 
 #include "sys/lock.h"
 
@@ -202,7 +204,14 @@ static void bt_av_notify_evt_handler(uint8_t event_id, esp_avrc_rn_param_t *even
     }
 }
 
-void bt_i2s_driver_install(void)
+/* 提示音和 A2DP 复用同一个通道。锁只覆盖单个写块或通道生命周期操作。 */
+static _lock_t s_channel_lock;
+static atomic_bool s_prompt_active;
+static bool s_temporary_tx;
+static unsigned s_tx_rate = 44100;
+static unsigned s_tx_channels = 2;
+
+static void install_locked(void)
 {
     /* 幂等保护：已经安装过就不再重复创建（重复安装会失败并触发断言复位） */
     if (tx_chan != NULL) {
@@ -224,6 +233,8 @@ void bt_i2s_driver_install(void)
     /* Enable the continuous channels */
     ESP_ERROR_CHECK(dac_continuous_enable(tx_chan));
 #else
+    s_tx_rate = 44100;
+    s_tx_channels = 2;
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     chan_cfg.auto_clear = true;
     i2s_std_config_t std_cfg = {
@@ -249,7 +260,15 @@ void bt_i2s_driver_install(void)
 #endif
 }
 
-void bt_i2s_driver_uninstall(void)
+static void bt_i2s_driver_install(void)
+{
+    _lock_acquire(&s_channel_lock);
+    if (!tx_chan) install_locked();
+    s_temporary_tx = false;  /* 重连后由蓝牙接管通道 */
+    _lock_release(&s_channel_lock);
+}
+
+static void uninstall_locked(void)
 {
     /* 幂等保护：未安装（或已卸载）时直接返回。
      * 旧代码在"断开连接"与"关蓝牙"两处都会卸载，第二次对已删除的通道操作会触发断言复位。 */
@@ -265,6 +284,75 @@ void bt_i2s_driver_uninstall(void)
     ESP_ERROR_CHECK(i2s_del_channel(tx_chan));
 #endif
     tx_chan = NULL;
+}
+
+void bt_i2s_driver_uninstall(void)
+{
+    _lock_acquire(&s_channel_lock);
+    uninstall_locked();
+    s_temporary_tx = false;
+    _lock_release(&s_channel_lock);
+}
+
+bool bt_prompt_active(void)
+{
+    return atomic_load(&s_prompt_active);
+}
+
+/* 16 kHz 单声道小端 PCM，位置单位为 1/65536 采样。
+ * 按当前协商的采样率和声道线性插值，不重配音乐时钟。 */
+bool bt_prompt_write(const uint8_t *pcm, size_t bytes, uint32_t *position)
+{
+#ifdef CONFIG_EXAMPLE_A2DP_SINK_OUTPUT_INTERNAL_DAC
+    return false;
+#else
+    static int16_t block[240 * 2];
+    atomic_store(&s_prompt_active, true);
+    _lock_acquire(&s_channel_lock);
+    if (!tx_chan) {
+        install_locked();
+        s_temporary_tx = true;
+    }
+    int32_t gain = audio_vol_prompt_gain_q15();
+    unsigned step = (16000u << 16) / s_tx_rate;
+    unsigned n = 0;
+    for (unsigned frame = 0; frame < 240; ++frame) {
+        size_t off = (*position >> 16) * 2;
+        int32_t sample = 0;
+        if (!pcm && off < bytes) {
+            /* 140 ms 低音、30 ms 间隔、170 ms 高音，两端各 10 ms 淡入淡出。 */
+            float t = *position / 65536.0f;
+            bool high = t >= 2720;
+            if (high) t -= 2720;
+            float remaining = (high ? 2720 : 2240) - t;
+            if (remaining > 0) {
+                float env = fminf(1.0f, fminf(t, remaining) / 160.0f);
+                sample = 10000 * env * sinf(t * (high ? 1318 : 880) * (6.2831853f / 16000));
+            }
+        } else if (pcm && off + 3 < bytes) {
+            int32_t a = (int16_t)(pcm[off] | (pcm[off + 1] << 8));
+            int32_t b = (int16_t)(pcm[off + 2] | (pcm[off + 3] << 8));
+            sample = a + ((b - a) * (int64_t)(*position & 65535) >> 16);
+        }
+        *position += step;
+        sample = sample * gain >> 15;
+        block[n++] = sample;
+        if (s_tx_channels == 2) block[n++] = sample;
+    }
+    size_t written = 0;
+    esp_err_t err = i2s_channel_write(tx_chan, block, n * 2, &written, 50);
+    _lock_release(&s_channel_lock);
+    return err == ESP_OK && written == n * 2;
+#endif
+}
+
+void bt_prompt_end(void)
+{
+    _lock_acquire(&s_channel_lock);
+    if (s_temporary_tx) uninstall_locked();
+    s_temporary_tx = false;
+    atomic_store(&s_prompt_active, false);
+    _lock_release(&s_channel_lock);
 }
 
 /* ============================ 状态查询（供串口屏） ============================ */
@@ -359,9 +447,10 @@ static void bt_av_hdl_a2d_evt(uint16_t event, void *p_param)
             s_a2d_conn_state_str[a2d->conn_stat.state], bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
         //断开连接
         if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
+            bool was_connected = bt_con_flag;
             bt_con_flag = 0;
             s_audio_state = ESP_A2D_AUDIO_STATE_STOPPED;
-            audio_source_on_bt_user_control();   // 断开连接后不再自动恢复蓝牙播放
+            audio_source_on_bt_disconnected();   // 断开连接后不再自动恢复蓝牙播放
             esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);  //设置蓝牙为可连接和可发现模式
             if(ui_get_page() == UI_PAGE_BT)
                 ui_push_bt_conn_state();
@@ -373,6 +462,7 @@ static void bt_av_hdl_a2d_evt(uint16_t event, void *p_param)
              * （use-after-free）；两者内部都有幂等守卫。 */
             bt_i2s_task_shut_down();
             bt_i2s_driver_uninstall();  //卸载iis驱动器和相关任务
+            if (was_connected) audio_source_bt_connection(false);
             audio_source_wroom_amp_set_power(false);   // 蓝牙断开 → 关断功放
         } 
         //连接成功
@@ -381,7 +471,9 @@ static void bt_av_hdl_a2d_evt(uint16_t event, void *p_param)
             bt_i2s_task_start_up(); //启动iis任务
             vTaskResume(s_bt_i2s_task_handle);
             write_data_sleep_flag = 1;
+            bool first_connection = !bt_con_flag;
             bt_con_flag = 1;
+            if (first_connection) audio_source_bt_connection(true);
             /* A2DP 重连 → 解除手表睡眠(SLEEP=2)锁定，恢复功放与灯带 */
             health_on_a2dp_connected();
             if(ui_get_page() == UI_PAGE_BT)
@@ -453,12 +545,20 @@ static void bt_av_hdl_a2d_evt(uint16_t event, void *p_param)
             dac_continuous_enable(tx_chan);
         #else
         //根据蓝牙音频参数配置 I2S 接口
+            _lock_acquire(&s_channel_lock);
+            if (!tx_chan) {
+                _lock_release(&s_channel_lock);
+                break;
+            }
             i2s_channel_disable(tx_chan);
             i2s_std_clk_config_t clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(sample_rate);
             i2s_std_slot_config_t slot_cfg = I2S_STD_MSB_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, ch_count);
             i2s_channel_reconfig_std_clock(tx_chan, &clk_cfg);
             i2s_channel_reconfig_std_slot(tx_chan, &slot_cfg);
             i2s_channel_enable(tx_chan);
+            s_tx_rate = sample_rate;
+            s_tx_channels = ch_count;
+            _lock_release(&s_channel_lock);
         #endif
             ESP_LOGI(BT_AV_TAG, "配置音频播放器: %x-%x-%x-%x",
                      a2d->audio_cfg.mcc.cie.sbc[0],
@@ -529,7 +629,7 @@ static void bt_av_hdl_avrc_ct_evt(uint16_t event, void *p_param)
                  rc->conn_stat.connected, bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
 
         s_ct_connected = rc->conn_stat.connected;
-        if (!s_ct_connected) audio_source_on_bt_user_control();
+        if (!s_ct_connected) audio_source_on_bt_disconnected();
         if (rc->conn_stat.connected) {
             /* 手机建立了 AVRCP 连接 = 用户正在用音箱 → 算整机休眠活动 */
             power_note_activity(POWER_SRC_AVRCP);

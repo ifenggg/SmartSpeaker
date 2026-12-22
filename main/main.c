@@ -101,7 +101,7 @@ static void key_scan(void* arg)
         {
             if (!is_long_press)
             {
-                uart_send("page 1");    // 短按：回到串口屏第 1 页（f1 待机界面）
+                uart_send("page 1");    // 短按：进入串口屏 main 页（ID 1）
                 // 短按
                 ESP_LOGI("esp","已短按");
             }
@@ -167,7 +167,13 @@ void app_main(void)
      * 点亮/熄灭由串口屏"灯带开关" → leds_on() / leds_off() 控制（调度级，不是初始化）。 */
     leds_init();
 
-    /* ---------- 7. 按键（原版 BOOT0/GPIO0 功能保留；GPIO32 Home 键见 audio_source.c） ---------- */
+    /* ---------- 7. 电池采样及初始页面同步 ---------- */
+    battery_adc_init();
+    if (ui_get_page() == UI_PAGE_UNKNOWN) {
+        ui_query_page();  // WROOM 单独复位时屏幕可能仍停在原页
+    }
+
+    /* ---------- 8. 按键（原版 BOOT0/GPIO0 功能保留；GPIO32 Home 键见 audio_source.c） ---------- */
     key_init();
     xTaskCreate(key_scan, "key_scan", 2048, NULL, 10, NULL);      //创建key扫描任务
 //              入口函数 终端显示函数名 栈深  参数 优先级 句柄
@@ -192,14 +198,6 @@ void app_main(void)
  * 说明：以下调用都不参与上电流程，需要调试/验证时才启用。
  *       启用方式：去掉对应的 #if 0 / 注释。
  * ===================================================================== */
-
-#if 0   /* ---------- 调试项 1：电池 ADC（当前不接入串口屏电量） ----------
- * 新版电池采样驱动在 main/adc.c：battery_adc_init()
- * （ADC1_CH0=GPIO36，150k:33k 分压）。本轮不接入串口屏，UI 电量保持原值；
- * 后续接入时再打开这一项。
- */
-    // battery_adc_init();
-#endif  /* ---------------- 调试项 1 结束 ---------------- */
 
 #if 0   /* ---------- 调试项 2：上电自动跑灯效（当前不需要：灯带上电必须是灭的） ----------
  * 灯带点亮现在完全由串口屏"灯带开关"控制，所以上电不再自动跑彩虹灯效。

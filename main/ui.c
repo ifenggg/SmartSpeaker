@@ -67,9 +67,9 @@ static const char *TAG = "UI";
 static ui_page_t s_page = UI_PAGE_UNKNOWN;      /* 屏幕当前页面；UI_PAGE_SLEEP = 已休眠 */
 static ui_page_t s_page_awake = UI_PAGE_UNKNOWN;/* 休眠前所在的页面（唤醒时恢复，便于立刻正确解析命令） */
 
-/* 电量：本阶段不初始化 ADC、也不做 ADC 采集，固定发送 60（见 ui_set_battery 注释） */
-static uint8_t   s_battery = 60;
-static bool      s_battery_valid = true;
+/* 首次成功采样前不向串口屏写入占位电量。 */
+static uint8_t s_battery;
+static bool s_battery_valid;
 
 /* 曲目/歌词文本缓存：屏幕切页后歌词控件会复位，需要用它重发一次 */
 static char s_title[80] = "";
@@ -95,7 +95,7 @@ static TickType_t s_bt_sw_tick  = 0;
 #define TJC_SW_OFF          0
 #define TJC_SW_OFF_LEGACY   2
 
-/* 页面名（屏幕切页时发回）→ 页面枚举 */
+/* 下标为屏幕页面 ID，顺序须与音箱.HMI 一致 */
 static const struct {
     const char *name;
     ui_page_t   page;
@@ -691,27 +691,19 @@ static bool ui_page_accepts_battery(void)
 {
     ui_page_t p = ui_get_page();
 
-    return (p == UI_PAGE_UNKNOWN || p == UI_PAGE_MAIN || p == UI_PAGE_LEDS ||
+    return (p == UI_PAGE_MAIN || p == UI_PAGE_LEDS ||
             p == UI_PAGE_SET || p == UI_PAGE_BT ||
             p == UI_PAGE_HEALTH || p == UI_PAGE_SD);
 }
 
 void ui_push_battery(void)
 {
-    if (!ui_page_accepts_battery()) {
+    if (!s_battery_valid || !ui_page_accepts_battery()) {
         return;
     }
     uart_send("ba.val=%u", (unsigned)s_battery);
 }
 
-/**
- * @brief 上报电量百分比
- *
- * 【本阶段约定】不能初始化 ADC、也不能调用 ADC 采样，所以电量固定为 60：
- *   · 开机默认值就是 60（s_battery 初值），上电后第一次切页即发 `ba.val=60`；
- *   · adc.c 里的电量转发已按你的要求注释停用，这里保留接口，
- *     等电池分压硬件（GPIO14 / ADC2_CH6）确认后再由 adc.c 调用。
- */
 void ui_set_battery(uint8_t percent)
 {
     if (percent > 100) {
@@ -722,7 +714,7 @@ void ui_set_battery(uint8_t percent)
     }
     s_battery = percent;
     s_battery_valid = true;
-    ESP_LOGI(TAG, "电量更新为 %u%% → 推送到屏幕", (unsigned)s_battery);
+    ESP_LOGD(TAG, "电量更新为 %u%% → 推送到屏幕", (unsigned)s_battery);
     ui_push_battery();
 }
 
@@ -971,7 +963,7 @@ static void cmd_bt_mute(void)
 static void cmd_bt_unmute(void)
 {
     bt_noi();                   /* 恢复到静音前的音量 */
-    audio_source_wroom_amp_set_mute(false);
+    audio_source_wroom_amp_set_mute(audio_vol_get() == 0);
     ui_push_bt_volume();
     ESP_LOGI(TAG, "串口屏：开启声音");
 }
@@ -1007,31 +999,11 @@ static void ui_on_tjc_key(uint8_t page_id, uint8_t comp_id, uint8_t event)
 
 static void ui_on_tjc_page_id(uint8_t page_id)
 {
-    /* sendme 的回复：页面 ID 由上位机的页面顺序决定。
-     * 只有把下表的"页面 ID → 页面名"填好，才能在"屏幕先上电、音箱后上电（或音箱复位）"
-     * 这种屏幕不会再主动发页面名的情况下，正确补发当前页状态。
-     * 填写示例（按上位机左侧页面列表顺序，从 0 开始）：
-     *     {"f1", "main", "leds", "set", "bt", "health", "sd"} */
-    static const char *const s_page_id_names[] = {
-        /* 0 */ NULL, /* 1 */ NULL, /* 2 */ NULL, /* 3 */ NULL,
-        /* 4 */ NULL, /* 5 */ NULL, /* 6 */ NULL,
-    };
-
-    const char *name = (page_id < ARRAY_SIZE(s_page_id_names)) ? s_page_id_names[page_id] : NULL;
-    if (name == NULL) {
-        ESP_LOGW(TAG, "屏幕当前页面 ID=%u，但[页面ID到页面名]对照表尚未配置"
-                      "（见 docs/串口屏对接遗漏清单.md）", page_id);
+    if (page_id >= ARRAY_SIZE(s_page_names)) {
+        ESP_LOGW(TAG, "未知屏幕页面 ID=%u", page_id);
         return;
     }
-
-    for (size_t i = 0; i < ARRAY_SIZE(s_page_names); i++) {
-        if (strcmp(name, s_page_names[i].name) == 0) {
-            ESP_LOGI(TAG, "屏幕当前页面: %s（ID=%u）", name, page_id);
-            ui_enter_page(s_page_names[i].page);    /* 内部会清掉 exit 待确认标记 */
-            return;
-        }
-    }
-    ESP_LOGW(TAG, "页面 ID=%u 对应名称 \"%s\" 不在已知页面名列表中", page_id, name);
+    ui_enter_page(s_page_names[page_id].page);
 }
 
 /* =====================================================================

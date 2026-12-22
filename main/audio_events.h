@@ -23,10 +23,12 @@ typedef enum {
     AUDIO_EVT_STOPPED,      /* 收到 STOPPED:S3,<seq> */
     AUDIO_EVT_ACK_WROOM,    /* 收到 ACK_OWNER:WROOM,<seq> */
     AUDIO_EVT_ACK_S3,       /* 收到 ACK_OWNER:S3,<seq> */
+    AUDIO_EVT_AI_READY,      /* 独立启动事件，无需持有音源 */
     AUDIO_EVT_CTRL,
     AUDIO_EVT_BT_STARTED,
     AUDIO_EVT_BT_PLAYING,
     AUDIO_EVT_BT_PAUSED,
+    AUDIO_EVT_BT_DISCONNECTED,
     AUDIO_EVT_BT_USER_CONTROL, /* 蓝牙播放被用户/外部改变，取消 AI 暂停后的自动恢复 */
 } audio_evt_type_t;
 

@@ -30,4 +30,5 @@ idf_component_register(SRCS "power.c" "amp.c"
                             "mux.c"
                             "main.c"
                     PRIV_REQUIRES esp_driver_i2s bt nvs_flash esp_ringbuf esp_driver_dac driver esp_adc esp_timer
+                    EMBED_FILES "assets/bt_connected.pcm" "assets/bt_disconnected.pcm" "assets/bt_missing.pcm"
                     INCLUDE_DIRS ".")

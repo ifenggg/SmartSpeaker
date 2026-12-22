@@ -62,6 +62,8 @@ static void audio_limit_block(int16_t *pcm, size_t samples)
 static _lock_t           s_lock;                       /* 保护多步更新（仅设置路径使用） */
 static volatile uint32_t s_gain_q15   = 32768u;        /* Q15 线性增益，32768 = 0dB */
 static volatile float    s_gain_db    = 0.0f;          /* 当前总衰减(dB)，仅用于显示 */
+static volatile uint32_t s_prompt_gain_q15;
+static uint8_t s_last_nonzero = AUDIO_VOL_DEFAULT;
 static volatile uint8_t  s_vol        = AUDIO_VOL_MAX; /* 本机音量 0..127 */
 static volatile uint8_t  s_vol_remote = 0x7f;          /* 手机绝对音量 0..0x7f */
 static volatile uint16_t s_dim_permille = AUDIO_DIM_FULL_PERMILLE;  /* 减弱系数（手表睡眠联动） */
@@ -93,6 +95,7 @@ static uint32_t audio_db_to_q15(float db)
 static void audio_update_gain_locked(void)
 {
     if (s_vol == 0) {
+        s_prompt_gain_q15 = 0;
         /* 本机音量 0 → 数字静音 */
         s_gain_db = -96.0f;
         s_gain_q15 = 0u;
@@ -102,6 +105,9 @@ static void audio_update_gain_locked(void)
     /* 基准衰减 + 本机音量贡献 */
     float db = AUDIO_TRIM_DB;
     db += AUDIO_VOL_RANGE_DB * (1.0f - (float)s_vol / (float)AUDIO_VOL_MAX);
+
+    /* 本地提示不继承上一部手机的静音或绝对音量。 */
+    s_prompt_gain_q15 = audio_db_to_q15(db) * s_dim_permille / AUDIO_DIM_FULL_PERMILLE;
 
 #if AUDIO_USE_REMOTE_VOL
     /* 模式B：手机把衰减责任交给接收端（本机已声明支持音量变化通知），
@@ -158,12 +164,24 @@ void audio_vol_set(uint8_t vol)
     }
 
     _lock_acquire(&s_lock);
+    if (vol) s_last_nonzero = vol;
     s_vol = vol;
     audio_update_gain_locked();
     _lock_release(&s_lock);
 
     ESP_LOGI(TAG, "本机音量 -> %u (增益 %lu/32768, 总衰减 %.1fdB)",
              (unsigned)vol, (unsigned long)s_gain_q15, (double)s_gain_db);
+}
+
+/* 串口屏迟到或重复的开声命令不能覆盖新的非零语音音量。 */
+void audio_vol_unmute(void)
+{
+    _lock_acquire(&s_lock);
+    if (!s_vol) {
+        s_vol = s_last_nonzero;
+        audio_update_gain_locked();
+    }
+    _lock_release(&s_lock);
 }
 
 uint8_t audio_vol_get(void)
@@ -186,6 +204,11 @@ void audio_vol_set_remote(uint8_t vol)
 uint8_t audio_vol_get_remote(void)
 {
     return s_vol_remote;
+}
+
+uint32_t audio_vol_prompt_gain_q15(void)
+{
+    return s_prompt_gain_q15;
 }
 
 uint32_t audio_vol_get_gain_q15(void)

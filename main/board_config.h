@@ -65,6 +65,13 @@
 #define S3_LINK_TX_BUF              2048
 #define S3_LINK_LINE_MAX            160
 
+/* 第三阶段 S3 读取实际音量。旧固件可在编译时定义为 0。 */
+#ifndef S3_CTRL_VOLUME_ACK
+#define S3_CTRL_VOLUME_ACK          1
+#endif
+/* 覆盖 S3 的 450/1250 ms 补发，按首次 REQ 到达时刻计算，不滑动续期。 */
+#define S3_REQ_DUPLICATE_MS         1500
+
 /* 协议超时（ms）。S3 是请求方，WROOM 负责在超时内完成切换。 */
 #define PROTO_STOP_TIMEOUT_MS       1000
 #define PROTO_READY_TIMEOUT_MS      1000

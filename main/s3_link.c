@@ -38,6 +38,7 @@ static s3_link_stats_t   s_stats;
 static const char *evt_name(audio_evt_type_t type)
 {
     switch (type) {
+    case AUDIO_EVT_AI_READY:   return "AI_READY";
     case AUDIO_EVT_REQ_S3:     return "REQ_S3";
     case AUDIO_EVT_RELEASE_S3: return "RELEASE_S3";
     case AUDIO_EVT_READY:      return "READY";
@@ -68,15 +69,37 @@ static bool parse_seq_token(const char *text, char *out, size_t out_size)
     return true;
 }
 
+/* 仅 RX 任务访问。主队列满时暂存最新 REQ，下一次轮询按队尾顺序补投。 */
+static audio_evt_t s_pending_req;
+
+static void retry_pending_req(void)
+{
+    if (s_pending_req.type != AUDIO_EVT_REQ_S3) return;
+    uint32_t age = (uint32_t)(esp_timer_get_time() / 1000) - s_pending_req.ts_ms;
+    if (age >= 2500) {
+        ESP_LOGW(TAG, "积压 REQ 已过期: %s", s_pending_req.seq);
+    } else if (xQueueSend(s_evt_queue, &s_pending_req, 0) != pdTRUE) {
+        return;
+    }
+    s_pending_req.type = AUDIO_EVT_NONE;
+}
+
 static void post_event(audio_evt_type_t type, const char *seq)
 {
     audio_evt_t evt = {0};
     evt.type = (uint8_t)type;
+    evt.ts_ms = (uint32_t)(esp_timer_get_time() / 1000);
     if (seq != NULL) {
         snprintf(evt.seq, sizeof(evt.seq), "%s", seq);
     }
 
-    if (s_evt_queue == NULL || xQueueSend(s_evt_queue, &evt, 0) != pdTRUE) {
+    if (type == AUDIO_EVT_REQ_S3) s_pending_req.type = AUDIO_EVT_NONE;
+    if (xQueueSend(s_evt_queue, &evt, 0) != pdTRUE) {
+        if (type == AUDIO_EVT_REQ_S3) {
+            s_pending_req = evt;
+            ESP_LOGW(TAG, "队列满，暂存 REQ:%s", seq);
+            return;
+        }
         s_stats.errors++;
         ESP_LOGE(TAG, "事件队列满，丢弃 %s seq=%s", evt_name(type), evt.seq);
         return;
@@ -162,6 +185,18 @@ static void handle_line(char *line)
 {
     s_stats.rx_lines++;
 
+    static const char ready[] = "EVENT:AI_READY,";
+    if (strncmp(line, ready, sizeof(ready) - 1) == 0) {
+        const char *id = line + sizeof(ready) - 1;
+        uint32_t value;
+        if (*id != '0' && decimal(id, strlen(id), &value) && value) {
+            post_event(AUDIO_EVT_AI_READY, id);
+        } else {
+            s_stats.errors++;
+            ESP_LOGW(TAG, "AI_READY 启动序号非法");
+        }
+        return;
+    }
     if (strncmp(line, "CTRL:", 5) == 0) {
         post_control(line + 5);
         return;
@@ -252,6 +287,7 @@ static void rx_task(void *arg)
 
     for (;;) {
         int n = uart_read_bytes(S3_LINK_UART, buf, sizeof(buf), pdMS_TO_TICKS(20));
+        retry_pending_req();
         if (n <= 0) {
             continue;
         }
@@ -266,12 +302,15 @@ static void rx_task(void *arg)
                 } else if (len > 0) {
                     if (line[len - 1] == '\r') --len;
                     line[len] = '\0';
-                    ESP_LOGI(TAG, "RX <- S3: %s", line);
-                    handle_line(line);
+                    if (len) {
+                        ESP_LOGI(TAG, "RX <- S3: %s", line);
+                        handle_line(line);
+                    }
                 }
                 len = 0;
                 overflow = false;
-            } else if (c == 0 || (unsigned char)c > 127) {
+            } else if ((c != '\r' && ((unsigned char)c < 32 || (unsigned char)c > 126)) ||
+                       (len && line[len - 1] == '\r')) {
                 overflow = true;
             } else if (len < sizeof(line) - 1) {
                 line[len++] = c;

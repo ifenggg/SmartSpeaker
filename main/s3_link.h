@@ -3,6 +3,10 @@
  * @brief WROOM <-> S3 的 UART1 文本协议链路（非阻塞）。
  *
  * CTRL:<命令>,<独立序号>[,<百分比>] → CTRL_ACK / CTRL_ERR
+ * S3_CTRL_VOLUME_ACK 开启时，仅音量成功帧为 CTRL_ACK:<命令>,<序号>,<实际百分比>。
+ * EVENT:AI_READY,<启动序号> → EVENT_ACK:AI_READY,<启动序号>
+ * 序号为非零十进制 uint32，每次 S3 启动重新选取，同次重试保持不变。
+ * ACK 表示已登记，重复通知仅回 ACK，不触发音源切换。
  * 所有权协议：
  *   S3  -> WROOM : REQ:S3,<seq>
  *   S3  -> WROOM : RELEASE:S3,<seq>（AI 进入 Idle 后主动释放音频）

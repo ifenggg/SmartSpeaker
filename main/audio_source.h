@@ -24,6 +24,10 @@ extern "C" {
 /** @brief 初始化音源管理（UART1、Home 键、状态机任务）。须在 amp_init() 之后调用。 */
 void audio_source_init(void);
 
+/* 仅在 A2DP 的实际连接边沿通知，AVRCP 单独断开不播报。 */
+void audio_source_bt_connection(bool connected);
+void audio_source_bt_missing(void);
+
 /**
  * @brief 通知音源管理：蓝牙播放状态被用户/外部改变。
  *
@@ -32,6 +36,7 @@ void audio_source_init(void);
  * 用户自己暂停/恢复/断开后，不再替用户覆盖状态。
  */
 void audio_source_on_bt_user_control(void);
+void audio_source_on_bt_disconnected(void);
 void audio_source_on_bt_started(void);
 void audio_source_on_bt_playback(bool playing);
 

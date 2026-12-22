@@ -101,6 +101,10 @@ void bt_sleep(void)
 
 void bt_work(void)
 {
+    if (!bt_con_flag) {
+        audio_source_bt_missing();
+        return;
+    }
     audio_source_on_bt_user_control();   /* 用户/外部恢复：取消 AI 暂停后的自动恢复意图 */
     s_bt_paused = false;
     audio_source_wroom_amp_set_power(true);            // 播放：开启功放
@@ -211,19 +215,14 @@ void bt_la(void)
     bt_avrcp_skip_remote(false);
 }
 /* 静音/开声：静音前记住当前音量，开声时恢复到该音量（而不是一律恢复到最大） */
-static uint8_t s_vol_before_mute = AUDIO_VOL_DEFAULT;
 void bt_sli(void)
 {
-    uint8_t cur = audio_vol_get();
-    if (cur != 0) {
-        s_vol_before_mute = cur;
-    }
     audio_vol_set(0);
     ESP_LOGI("bt","静音");
 }
 void bt_noi(void)
 {
-    audio_vol_set(s_vol_before_mute ? s_vol_before_mute : AUDIO_VOL_DEFAULT);
+    audio_vol_unmute();
     ESP_LOGI("bt","开声");
 }
 
@@ -321,7 +320,8 @@ static void bt_i2s_task_handler(void *arg)
             #ifdef CONFIG_EXAMPLE_A2DP_SINK_OUTPUT_INTERNAL_DAC     //内部DAC
                 dac_continuous_write(tx_chan, data, item_size, &bytes_written, -1);
             #else
-                i2s_channel_write(tx_chan, data, item_size, &bytes_written, portMAX_DELAY);     //外部I2S
+                if (!bt_prompt_active())
+                    i2s_channel_write(tx_chan, data, item_size, &bytes_written, portMAX_DELAY);     //外部I2S
             #endif
                 vRingbufferReturnItem(s_ringbuf_i2s, (void *)data);     //释放已处理的数据项
             }

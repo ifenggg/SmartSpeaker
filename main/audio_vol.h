@@ -90,6 +90,7 @@ void audio_vol_init(void);
  * @param vol 0..127，0 = 数字静音（输出全零）
  */
 void audio_vol_set(uint8_t vol);
+void audio_vol_unmute(void);
 
 /**
  * @brief 读取当前本机音量
@@ -114,6 +115,7 @@ uint8_t audio_vol_get_remote(void);
  * @brief 读取当前线性增益(Q15)，32768 = 0dB
  */
 uint32_t audio_vol_get_gain_q15(void);
+uint32_t audio_vol_prompt_gain_q15(void);
 
 /**
  * @brief 读取当前总衰减(dB)，负值

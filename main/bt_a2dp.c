@@ -216,7 +216,7 @@ void bt_app_shutdown(void)
     }
     s_bt_a2dp_on = false;
     bt_media_reset();
-    audio_source_on_bt_user_control();   /* 用户关闭蓝牙：取消 AI 暂停后的自动恢复意图 */
+    audio_source_on_bt_disconnected();   /* 用户关闭蓝牙：取消 AI 暂停后的自动恢复意图 */
 
     /* 先让对端暂停播放。**只在真的连着时才发**：没连的时候发会得到 BTC 的
      * "btc_avrc_ct_send_passthrough_cmd() called when RC is not connected" 警告，
@@ -231,8 +231,9 @@ void bt_app_shutdown(void)
     if (bt_con_flag)
     {
         vTaskDelay(200 / portTICK_PERIOD_MS);   // 给对端一点时间处理 PAUSE
-        bt_i2s_driver_uninstall();  //卸载iis驱动器
         bt_i2s_task_shut_down();    //关闭I2S任务并释放环形缓冲区（旧代码漏了这一步）
+        bt_i2s_driver_uninstall();
+        if (bt_con_flag) audio_source_bt_connection(false);
         bt_con_flag = 0;            //蓝牙连接标志清零（旧代码不清零，导致后续判断/重复反初始化出错）
     }
 
