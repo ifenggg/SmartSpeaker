@@ -472,12 +472,35 @@ void AfeAudioEngine::HandleWakeWordResult(const afe_fetch_result_t* result) {
 
     last_detected_wake_word_ = wake_words_[model_index];
     xEventGroupClearBits(event_group_, kWakeWordEnabled);
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+    // Let the idle wake callback take over the running AFE before UpdateActiveState
+    // can clear kAfeActive and schedule a destructive buffer reset.
+    const bool already_processing = xEventGroupGetBits(event_group_) & kVoiceProcessingEnabled;
+    if (wake_word_detected_callback_) {
+        wake_word_detected_callback_(last_detected_wake_word_);
+    }
+    UpdateActiveState();
+    // ProcessingTask sampled its bits before detection. The current fetch is
+    // already in the cache and won't be output again on this idle handover.
+    if (!already_processing && (xEventGroupGetBits(event_group_) & kVoiceProcessingEnabled) &&
+        output_callback_ && frame_samples_ > 0) {
+        const auto available = wake_word_audio_cache_.Size();
+        const size_t samples = frame_samples_;
+        if (available >= samples) {
+            std::vector<int16_t> prefix(samples);
+            if (wake_word_audio_cache_.Read(available - samples, prefix.data(), samples) == samples)
+                output_callback_(std::move(prefix));
+        }
+    }
+    wake_word_audio_cache_.Clear();
+#else
     // UpdateActiveState marks the AFE controls dirty; the next loop iteration
     // of ProcessingTask disables WakeNet via ApplyAfeControls.
     UpdateActiveState();
     if (wake_word_detected_callback_) {
         wake_word_detected_callback_(last_detected_wake_word_);
     }
+#endif
 }
 
 void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result) {

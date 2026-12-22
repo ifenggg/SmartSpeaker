@@ -7,6 +7,9 @@
 
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_random.h"
+#include "wifi_manager.h"
+#include "application.h"
 #include "esp_timer.h"
 #include "sdkconfig.h"
 
@@ -23,6 +26,7 @@ constexpr uint8_t kCommandRequestOwnership = 1;
  * S3 then never races into Error at the same instant as a valid retry.
  */
 constexpr uint32_t kPrepareTimeoutMs = 2500;
+constexpr uint32_t kRequestRetryAtMs[] = {450, 1250};
 constexpr uint32_t kStartTimeoutMs = 3000;
 constexpr uint32_t kOwnerTimeoutMs = 2500;
 constexpr uint32_t kReleaseRetryMs = 2000;
@@ -131,6 +135,7 @@ bool S3AudioLink::RequestOwnership() {
     }
 
     uint8_t command = kCommandRequestOwnership;
+    return_late_grant_.store(false);
     if (xQueueSend(command_queue_, &command, 0) != pdTRUE) {
         ESP_LOGE(TAG, "[S3通信] 命令队列已满，音频控制权请求被丢弃");
         return false;
@@ -141,6 +146,7 @@ bool S3AudioLink::RequestOwnership() {
 
 void S3AudioLink::OnAudioOutputRequested() {
 #if CONFIG_SMART_SPEAKER_AUTO_REQUEST_AUDIO
+    return_late_grant_.store(false);
     audio_requested_.store(true);
 #endif
 
@@ -183,7 +189,10 @@ void S3AudioLink::OnAudioOutputRequested() {
 }
 
 void S3AudioLink::OnAudioOutputIdle() {
-    audio_requested_.store(false);
+    // A failed cloud connection may return to Idle before OWNER:S3 arrives.
+    if (audio_requested_.exchange(false)) {
+        return_late_grant_.store(true);
+    }
     request_pending_.store(false);
 
     if (owner_.load() != Owner::S3) {
@@ -252,6 +261,7 @@ void S3AudioLink::Task() {
         }
 
         PollControl();
+        PollAiReady();
         HandleReleaseRequest();
         CheckTimeout();
         LogPeriodicStatus();
@@ -272,7 +282,9 @@ void S3AudioLink::HandleRequestCommand() {
     request_seq_counter_++;
     snprintf(request_seq_, sizeof(request_seq_), "%u", static_cast<unsigned>(request_seq_counter_));
     state_.store(State::Requesting);
-    deadline_ms_ = NowMs() + kPrepareTimeoutMs;
+    request_started_ms_ = NowMs();
+    request_retries_ = 0;
+    deadline_ms_ = request_started_ms_ + kPrepareTimeoutMs;
 
     if (!SendLine("REQ:S3,%s", request_seq_)) {
         state_.store(State::Error);
@@ -321,7 +333,8 @@ void S3AudioLink::MaybeRequestPendingOwnership() {
     RequestOwnership();
 }
 
-bool S3AudioLink::ExecuteControl(VoiceControl command) {
+bool S3AudioLink::ExecuteControl(VoiceControl command, int& applied_volume) {
+    applied_volume = -1;
     if (!initialized_.load())
         return false;
     if (++control_counter_ == 0)
@@ -332,10 +345,57 @@ bool S3AudioLink::ExecuteControl(VoiceControl command) {
     ControlResult reply{};
     while (NowMs() - request.started < 2600) {
         if (xQueueReceive(results_, &reply, pdMS_TO_TICKS(100)) == pdTRUE &&
-            reply.seq == request.seq)
+            reply.seq == request.seq) {
+            applied_volume = reply.applied_volume;
             return reply.ok;
+        }
     }
     return false;
+}
+
+void S3AudioLink::PollAiReady() {
+    if (ai_ready_done_ || !ai_ready_requested_) {
+        return;
+    }
+    const uint32_t now = NowMs();
+    if (ai_ready_attempts_ && now - ai_ready_sent_ms_ < 500) {
+        return;
+    }
+    if (ai_ready_attempts_ >= 3) {
+        ai_ready_done_ = true;
+        ESP_LOGW(TAG, "AI_READY ACK timeout seq=%lu", static_cast<unsigned long>(ai_ready_seq_));
+        return;
+    }
+    auto& wifi = WifiManager::GetInstance();
+    if (!wifi.IsConnected() || wifi.IsConfigMode() ||
+        Application::GetInstance().GetDeviceState() == kDeviceStateWifiConfiguring) {
+        ai_ready_done_ = true;
+        ESP_LOGW(TAG, "AI_READY cancelled: disconnected or configuring");
+        return;
+    }
+    if (!ai_ready_attempts_) {
+        ai_ready_seq_ = esp_random();
+        if (!ai_ready_seq_) {
+            ai_ready_seq_ = 1;
+        }
+    }
+    ++ai_ready_attempts_;
+    ai_ready_sent_ms_ = now;
+    SendLine("EVENT:AI_READY,%lu", static_cast<unsigned long>(ai_ready_seq_));
+}
+
+bool S3AudioLink::ProcessAiReadyAck(const char* line) {
+    constexpr char prefix[] = "EVENT_ACK:AI_READY,";
+    if (strncmp(line, prefix, sizeof(prefix) - 1) != 0) {
+        return false;
+    }
+    char expected[11];
+    snprintf(expected, sizeof(expected), "%lu", static_cast<unsigned long>(ai_ready_seq_));
+    if (!ai_ready_done_ && ai_ready_attempts_ && strcmp(line + sizeof(prefix) - 1, expected) == 0) {
+        ai_ready_done_ = true;
+        ESP_LOGI(TAG, "AI_READY ACK seq=%s", expected);
+    }
+    return true;
 }
 
 void S3AudioLink::PollControl() {
@@ -364,12 +424,13 @@ bool S3AudioLink::ProcessControlReply(const char* line) {
     auto& r = pending_control_;
     if (!r.seq)
         return true;
-    if (!MatchesControlReply(line, r.command.name, r.seq)) {
+    int applied_volume = -1;
+    if (!MatchesControlReply(line, r.command.name, r.seq, &applied_volume)) {
         ESP_LOGW(TAG, "Ignoring mismatched CTRL reply: %s", line);
         return true;
     }
     ESP_LOGI(TAG, "RX %s", line);
-    ControlResult result{r.seq, ok};
+    ControlResult result{r.seq, ok, applied_volume};
     r = {};
     xQueueOverwrite(results_, &result);
     return true;
@@ -380,7 +441,7 @@ void S3AudioLink::ProcessLine(char* line) {
     if (!TrimLine(line, &length)) {
         return;
     }
-    if (ProcessControlReply(line))
+    if (ProcessAiReadyAck(line) || ProcessControlReply(line))
         return;
     if (line[0] == '#') {
         ESP_LOGI(TAG, "[S3通信] 忽略注释行: %s", line);
@@ -428,10 +489,17 @@ void S3AudioLink::HandlePrepare(const char* seq) {
         ESP_LOGW(TAG, "[S3通信] PREPARE 序号不匹配（当前=%s，收到=%s），忽略", request_seq_, seq);
         return;
     }
-    if (state_.load() == State::Releasing || state_.load() == State::Stopping) {
-        ESP_LOGW(TAG, "[S3通信] 正在释放或停止音频，忽略 PREPARE");
+    const auto state = state_.load();
+    if (state != State::Requesting && state != State::Ready) {
+        ESP_LOGW(TAG, "[S3通信] 忽略过期 PREPARE，状态=%s", StateName(state));
         return;
     }
+    if (state == State::Ready) {
+        SendLine("READY:S3,%s", seq);
+        return;
+    }
+    ESP_LOGI(TAG, "[link] PREPARE seq=%s after %lu ms, retries=%u", seq,
+             static_cast<unsigned long>(NowMs() - request_started_ms_), unsigned(request_retries_));
 
     /* Re-handshake must not leave the old TX running. */
     codec_->SetTransportAllowed(false);
@@ -521,6 +589,11 @@ void S3AudioLink::HandleOwnerWroom(const char* seq) {
 }
 
 void S3AudioLink::HandleOwnerS3(const char* seq) {
+    if (!SeqMatches(seq) || (state_.load() != State::Active && state_.load() != State::Releasing)) {
+        ESP_LOGW(TAG, "[link] ignoring stale OWNER:S3 seq=%s, state=%s", seq,
+                 StateName(state_.load()));
+        return;
+    }
     owner_.store(Owner::S3);
     if (!SendLine("ACK_OWNER:S3,%s", seq)) {
         ESP_LOGE(TAG, "[S3通信] ACK_OWNER:S3 发送失败");
@@ -529,8 +602,11 @@ void S3AudioLink::HandleOwnerS3(const char* seq) {
 
     if (state_.load() == State::Active) {
         deadline_ms_ = 0;
-    } else if (state_.load() == State::Idle) {
-        ESP_LOGW(TAG, "[S3通信] 收到 OWNER:S3 但 S3 尚未 START，音频仍保持关闭");
+        if (return_late_grant_.exchange(false) && !audio_requested_.load()) {
+            release_requested_.store(true);
+        } else if (config_.on_output_ready) {
+            config_.on_output_ready();
+        }
     }
 }
 
@@ -538,7 +614,18 @@ void S3AudioLink::CheckTimeout() {
     if (deadline_ms_ == 0) {
         return;
     }
-    if (static_cast<int32_t>(NowMs() - deadline_ms_) < 0) {
+    const auto now = NowMs();
+    if (static_cast<int32_t>(now - deadline_ms_) < 0) {
+        // A reset can leave a partial UART line or a busy peer. Never retry
+        // after PREPARE, after cancellation, or with a new session number.
+        if (state_.load() == State::Requesting && !return_late_grant_.load() &&
+            request_retries_ < sizeof(kRequestRetryAtMs) / sizeof(kRequestRetryAtMs[0]) &&
+            now - request_started_ms_ >= kRequestRetryAtMs[request_retries_]) {
+            ++request_retries_;
+            ESP_LOGW(TAG, "[link] retry REQ seq=%s attempt=%u", request_seq_,
+                     unsigned(request_retries_ + 1));
+            SendLine("REQ:S3,%s", request_seq_);
+        }
         return;
     }
 
@@ -546,7 +633,9 @@ void S3AudioLink::CheckTimeout() {
     deadline_ms_ = 0;
     switch (state) {
         case State::Requesting:
-            ESP_LOGE(TAG, "[S3通信] 等待 WROOM PREPARE 超时，MUX 保持原状");
+            ESP_LOGE(TAG, "[S3通信] 等待 WROOM PREPARE 超时 seq=%s retries=%u，S3 TX 仍关闭",
+                     request_seq_, unsigned(request_retries_));
+            owner_.store(Owner::Unknown);
             state_.store(State::Error);
             break;
         case State::Ready:
@@ -618,9 +707,13 @@ bool S3AudioLink::SendLine(const char* fmt, ...) {
         return false;
     }
 
-    memcpy(frame, body, static_cast<size_t>(length));
-    frame[length] = '\n';
-    const size_t frame_length = static_cast<size_t>(length) + 1;
+    // WROOM discards invalid RX data through LF. Terminate any partial
+    // reset-time line before REQ; an empty line is ignored by the peer.
+    const size_t prefix = strncmp(body, "REQ:S3,", 7) == 0 ? 1 : 0;
+    frame[0] = '\n';
+    memcpy(frame + prefix, body, static_cast<size_t>(length));
+    frame[prefix + length] = '\n';
+    const size_t frame_length = prefix + static_cast<size_t>(length) + 1;
     const int written = uart_write_bytes(config_.uart_num, frame, frame_length);
     if (written != static_cast<int>(frame_length)) {
         ESP_LOGE(TAG, "[S3通信] UART 写入不完整: %d/%u", written,

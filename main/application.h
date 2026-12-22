@@ -123,6 +123,7 @@ public:
     void PlaySound(const std::string_view& sound);
     AudioService& GetAudioService() { return audio_service_; }
     void FinishVoiceControl();
+    void TryPlayWakePrompt();  // Main task only, after listening and output are ready.
 
     /**
      * Reset protocol resources (thread-safe)
@@ -149,6 +150,9 @@ private:
     AudioService audio_service_;
     std::atomic<bool> local_control_{false};
     std::atomic<bool> suppress_cloud_reply_{false};
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+    std::atomic<bool> ignore_wake_reply_{false};
+#endif
     NotifyPlayer notify_player_;
     uint32_t notification_playback_id_ = 0;
     std::unique_ptr<Ota> ota_;
@@ -157,10 +161,13 @@ private:
 
     bool has_server_time_ = false;
     bool startup_completed_ = false;
+    std::atomic<bool> startup_protocol_ok_{false};
     bool pending_startup_wake_word_hint_ = false;
     bool aborted_ = false;
     bool assets_version_checked_ = false;
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
+    int64_t wake_started_us_ = 0;
+    bool wake_speech_started_ = false;
     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
     uint32_t listening_no_voice_seconds_ = 0;  // Continuous silence while listening
     bool listening_timeout_requested_ = false;

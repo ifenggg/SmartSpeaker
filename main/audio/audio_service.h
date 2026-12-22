@@ -24,6 +24,9 @@
 #include "fixed_queue.h"
 #include "ogg_demuxer.h"
 #include "protocol.h"
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+#include "wake_capture.h"
+#endif
 
 /*
  * There are two types of audio data flow:
@@ -38,10 +41,18 @@
  */
 
 #define OPUS_FRAME_DURATION_MS 60
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+#define MAX_ENCODE_TASKS_IN_QUEUE 4
+#else
 #define MAX_ENCODE_TASKS_IN_QUEUE 2
+#endif
 #define MAX_PLAYBACK_TASKS_IN_QUEUE 2
 #define MAX_DECODE_PACKETS_IN_QUEUE (1200 / OPUS_FRAME_DURATION_MS)
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+#define MAX_SEND_PACKETS_IN_QUEUE (4800 / OPUS_FRAME_DURATION_MS)
+#else
 #define MAX_SEND_PACKETS_IN_QUEUE (2400 / OPUS_FRAME_DURATION_MS)
+#endif
 #define AUDIO_TESTING_MAX_DURATION_MS 10000
 #define MAX_TIMESTAMPS_IN_QUEUE 3
 
@@ -97,6 +108,9 @@ enum AudioTaskType {
 
 struct AudioTask {
     AudioTaskType type;
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+    uint32_t capture_generation = 0;
+#endif
     std::vector<int16_t> pcm;
     uint32_t timestamp = 0;
     uint32_t playback_id = 0;
@@ -120,6 +134,11 @@ public:
     void Start();
     void Stop();
     void EncodeWakeWord();
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+    void BeginWakeCapture();
+    bool WakeCapturePending();
+    WakeCapture::Result ReleaseWakeCapture();
+#endif
     std::unique_ptr<AudioStreamPacket> PopWakeWordPacket();
     const std::string& GetLastWakeWord() const;
     std::vector<std::string> GetWakeWords() const;
@@ -180,6 +199,9 @@ private:
     TaskHandle_t audio_output_task_handle_ = nullptr;
     TaskHandle_t opus_codec_task_handle_ = nullptr;
     std::mutex audio_queue_mutex_;
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+    WakeCapture wake_capture_;
+#endif
     std::condition_variable audio_queue_cv_;
     // Testing records up to AUDIO_TESTING_MAX_DURATION_MS, then swaps into the
     // decode queue. Both queues must share this capacity so swap() is valid.
@@ -199,7 +221,7 @@ private:
     FixedQueue<uint32_t, MAX_TIMESTAMPS_IN_QUEUE> timestamp_queue_;
 
     bool audio_engine_initialized_ = false;
-    bool voice_detected_ = false;
+    std::atomic<bool> voice_detected_{false};
 #if CONFIG_USE_DEVICE_AEC
     bool device_aec_enabled_ = true;
 #else

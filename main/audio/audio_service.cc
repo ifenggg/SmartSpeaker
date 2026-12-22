@@ -94,10 +94,15 @@ void AudioService::Initialize(AudioCodec* codec) {
         }
     });
     audio_engine_->OnWakeWordDetected([this](const std::string& wake_word) {
+#if !CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
         xEventGroupClearBits(event_group_, AS_EVENT_WAKE_WORD_RUNNING);
+#endif
         if (callbacks_.on_wake_word_detected) {
             callbacks_.on_wake_word_detected(wake_word);
         }
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+        xEventGroupClearBits(event_group_, AS_EVENT_WAKE_WORD_RUNNING);
+#endif
     });
 
     esp_timer_create_args_t audio_power_timer_args = {
@@ -181,6 +186,10 @@ void AudioService::Stop() {
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
         ++playback_generation_;
         audio_encode_queue_.clear();
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+        wake_capture_.Cancel();
+        audio_send_queue_.clear();
+#endif
         audio_decode_queue_.clear();
         audio_playback_queue_.clear();
         audio_testing_queue_.clear();
@@ -492,9 +501,17 @@ void AudioService::OpusCodecTask() {
                     if (task.type == kAudioTaskTypeEncodeToSendQueue) {
                         {
                             std::lock_guard<std::mutex> lock2(audio_queue_mutex_);
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+                            // An in-flight encoder may finish after a cancelled connection.
+                            if (task.capture_generation != wake_capture_.Generation())
+                                continue;
+#endif
                             /* Never let a full send queue stall encoding: stale realtime
                              * audio is useless to the server, so drop the oldest packet. */
                             if (audio_send_queue_.size() >= MAX_SEND_PACKETS_IN_QUEUE) {
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+                                wake_capture_.Overflow();
+#endif
                                 audio_send_queue_.pop_front();
                             }
                             audio_send_queue_.push_back(std::move(packet));
@@ -577,6 +594,14 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
 
         /* If the task is to send queue, we need to set the timestamp */
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+        if (type == kAudioTaskTypeEncodeToSendQueue) {
+            if (!IsAudioProcessorRunning())
+                return;
+            task.capture_generation = wake_capture_.Generation();
+            wake_capture_.Observe(voice_detected_.load());
+        }
+#endif
         if (type == kAudioTaskTypeEncodeToSendQueue && !timestamp_queue_.empty()) {
             task.timestamp = timestamp_queue_.front();
             timestamp_queue_.pop_front();
@@ -587,6 +612,9 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
          * whole input pipeline when the send queue stops being drained (e.g. network
          * congestion or a failed UDP send). */
         if (audio_encode_queue_.size() >= MAX_ENCODE_TASKS_IN_QUEUE) {
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+            wake_capture_.Overflow();
+#endif
             audio_encode_queue_.pop_front();
             dropped_total = ++debug_statistics_.encode_drop_count;
         }
@@ -630,6 +658,10 @@ bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> pa
 
 std::unique_ptr<AudioStreamPacket> AudioService::PopPacketFromSendQueue() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+    if (wake_capture_.Holding())
+        return nullptr;
+#endif
     if (audio_send_queue_.empty()) {
         return nullptr;
     }
@@ -710,6 +742,51 @@ void AudioService::ReleaseWakeWordResources() {
 #endif
 }
 
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+void AudioService::BeginWakeCapture() {
+    // Called by the fetch task only on an idle WakeNet hit. Keep the hot mic and
+    // encoder running; no channel access or main-task state changes here.
+    {
+        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        wake_capture_.Begin();
+        audio_encode_queue_.clear();
+        audio_send_queue_.clear();
+    }
+    voice_detected_ = false;
+    audio_input_need_warmup_ = false;
+    xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
+    audio_engine_->EnableVoiceProcessing(true);
+}
+
+bool AudioService::WakeCapturePending() {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    return wake_capture_.Holding();
+}
+
+WakeCapture::Result AudioService::ReleaseWakeCapture() {
+    std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+    auto count = audio_send_queue_.size();
+    auto result = wake_capture_.Decide(count);
+    if (result == WakeCapture::Result::Waiting)
+        return result;
+    if (result == WakeCapture::Result::Overflow) {
+        // Never execute a truncated command (especially a missing negation).
+        wake_capture_.Cancel();
+        audio_encode_queue_.clear();
+        audio_send_queue_.clear();
+    } else if (result == WakeCapture::Result::Prompt) {
+        // Discard the wake tail, keeping two frames for a new speech onset.
+        while (audio_send_queue_.size() > 2)
+            audio_send_queue_.pop_front();
+    }
+    auto remaining = audio_send_queue_.size();
+    lock.unlock();
+    ESP_LOGI(TAG, "[wake] buffered=%u ms, upload=%u packets",
+             unsigned(count * OPUS_FRAME_DURATION_MS), unsigned(remaining));
+    return result;
+}
+#endif
+
 void AudioService::EnableVoiceProcessing(bool enable) {
     ESP_LOGD(TAG, "%s voice processing", enable ? "Enabling" : "Disabling");
 
@@ -718,6 +795,16 @@ void AudioService::EnableVoiceProcessing(bool enable) {
             return;
         }
         ResetDecoder();
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+        {
+            std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+            if (wake_capture_.Holding()) {
+                // listen/start was sent. No 120 ms warmup or AFE restart on handover.
+                wake_capture_.Listen();
+                return;
+            }
+        }
+#endif
         audio_input_need_warmup_ = true;
         {
             std::lock_guard<std::mutex> lock(input_resampler_mutex_);
@@ -732,6 +819,13 @@ void AudioService::EnableVoiceProcessing(bool enable) {
             audio_engine_->EnableVoiceProcessing(false);
         }
         xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+        voice_detected_ = false;
+        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        wake_capture_.Cancel();
+        audio_encode_queue_.clear();
+        audio_send_queue_.clear();
+#endif
     }
 }
 

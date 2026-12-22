@@ -8,5 +8,6 @@ struct VoiceControl {
     int percent = -1;
 };
 
-VoiceControl ParseVoiceControl(std::string_view text);
-bool MatchesControlReply(std::string_view line, const char* name, uint32_t seq);
+VoiceControl ParseVoiceControl(std::string_view text, bool question_mark = false);
+bool MatchesControlReply(std::string_view line, const char* name, uint32_t seq,
+                         int* applied_volume = nullptr);

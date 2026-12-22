@@ -209,6 +209,11 @@ void Application::Initialize() {
         xEventGroupSetBits(event_group_, MAIN_EVENT_SEND_AUDIO);
     };
     callbacks.on_wake_word_detected = [this](const std::string& wake_word) {
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3 && CONFIG_USE_AFE_WAKE_WORD && CONFIG_USE_AUDIO_PROCESSOR
+        // The AFE fetch task still owns the live microphone at this point.
+        if (GetDeviceState() == kDeviceStateIdle && !local_control_)
+            audio_service_.BeginWakeCapture();
+#endif
         xEventGroupSetBits(event_group_, MAIN_EVENT_WAKE_WORD_DETECTED);
     };
     callbacks.on_vad_change = [this](bool speaking) {
@@ -397,6 +402,22 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+            if (GetDeviceState() == kDeviceStateListening && !local_control_ &&
+                audio_service_.WakeCapturePending()) {
+                const auto result = audio_service_.ReleaseWakeCapture();
+                if (result == WakeCapture::Result::Overflow) {
+                    ESP_LOGW(TAG, "[wake] incomplete audio, cancelling this turn");
+                    audio_service_.EnableVoiceProcessing(false);
+                    HandleExitAiSessionEvent();
+                } else if (result != WakeCapture::Result::Waiting) {
+                    wake_speech_started_ = result == WakeCapture::Result::Speech;
+                    ESP_LOGI(TAG, "[wake] %s",
+                             wake_speech_started_ ? "continuous speech" : "prompt");
+                    TryPlayWakePrompt();
+                }
+            }
+#endif
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
                 if (local_control_)
                     continue;
@@ -418,6 +439,12 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_VAD_CHANGE) {
             if (GetDeviceState() == kDeviceStateListening) {
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+                if (wake_started_us_ && audio_service_.IsVoiceDetected() &&
+                    !audio_service_.WakeCapturePending()) {
+                    wake_speech_started_ = true;
+                }
+#endif
                 listening_no_voice_seconds_ = 0;
                 auto led = Board::GetInstance().GetLed();
                 led->OnStateChanged();
@@ -545,12 +572,14 @@ void Application::HandleActivationDoneEvent() {
     auto& board = Board::GetInstance();
     board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
 
+#ifndef CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
     if (!has_error) {
         Schedule([this]() {
             // Play the success sound to indicate the device is ready
             audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);
         });
     }
+#endif
 }
 
 void Application::ActivationTask() {
@@ -756,6 +785,9 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnAudioChannelOpened([this, codec, &board]() {
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+        ignore_wake_reply_ = false;
+#endif
         if (!local_control_)
             suppress_cloud_reply_ = false;
         board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
@@ -827,12 +859,20 @@ void Application::InitializeProtocol() {
                     StartNotification(std::move(url), std::move(subtitles));
             });
         } else if (strcmp(type->valuestring, "tts") == 0) {
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+            if (ignore_wake_reply_)
+                return;
+#endif
             auto state = cJSON_GetObjectItem(root, "state");
             if (!cJSON_IsString(state)) {
                 return;
             }
             if (strcmp(state->valuestring, "start") == 0) {
                 Schedule([this]() {
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+                    if (ignore_wake_reply_)
+                        return;
+#endif
                     if (suppress_cloud_reply_)
                         return;
                     aborted_ = false;
@@ -871,6 +911,26 @@ void Application::InitializeProtocol() {
             if (cJSON_IsString(text)) {
                 std::string message(text->valuestring);
                 auto normalized = NormalizeVoiceText(message);
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+                if (normalized.empty())
+                    return;
+                if ((normalized == "你好小智" || normalized == "小智") &&
+                    GetDeviceState() == kDeviceStateListening) {
+                    if (!ignore_wake_reply_.exchange(true)) {
+                        ESP_LOGI(TAG, "[wake] wake-only STT, resume listening");
+                        Schedule([this] {
+                            if (!ignore_wake_reply_ || local_control_ || !protocol_ ||
+                                GetDeviceState() != kDeviceStateListening ||
+                                !protocol_->IsAudioChannelOpened())
+                                return;
+                            protocol_->SendAbortSpeaking(kAbortReasonNone);
+                            protocol_->SendStartListening(listening_mode_);
+                        });
+                    }
+                    return;
+                }
+                ignore_wake_reply_ = false;
+#endif
                 const bool exit_command = IsVoiceExitCommand(normalized);
                 auto state = GetDeviceState();
                 if (!exit_command &&
@@ -971,7 +1031,7 @@ void Application::InitializeProtocol() {
         }
     });
 
-    protocol_->Start();
+    startup_protocol_ok_ = protocol_->Start();
 }
 
 void Application::ShowActivationCode(const std::string& code, const std::string& message) {
@@ -1195,6 +1255,12 @@ void Application::HandleExitAiSessionEvent() {
 }
 
 void Application::HandleWakeWordDetectedEvent() {
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+    if (audio_service_.WakeCapturePending() &&
+        (!protocol_ || local_control_ || GetDeviceState() != kDeviceStateIdle)) {
+        audio_service_.EnableVoiceProcessing(false);
+    }
+#endif
     if (local_control_)
         return;
     if (!protocol_) {
@@ -1235,7 +1301,9 @@ void Application::HandleWakeWordDetectedEvent() {
 
 void Application::BeginWakeWordInvoke(const std::string& wake_word) {
     // Must run in the main task with the device in idle state
+#ifndef CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
     audio_service_.EncodeWakeWord();
+#endif
 
     // Always pass through the connecting state, even if the audio channel is
     // already opened. ContinueWakeWordInvoke() rejects any other state, so
@@ -1243,10 +1311,21 @@ void Application::BeginWakeWordInvoke(const std::string& wake_word) {
     if (!SetDeviceState(kDeviceStateConnecting)) {
         // Wake word detection was stopped by the detection itself; restore it
         // so the device does not become unresponsive to wake words.
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+        if (audio_service_.WakeCapturePending())
+            audio_service_.EnableVoiceProcessing(false);
+#endif
         audio_service_.EnableWakeWordDetection(true);
         return;
     }
 
+#ifdef CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+    // Overlap the existing non-blocking UART handshake with network setup.
+    wake_started_us_ = esp_timer_get_time();
+    wake_speech_started_ = false;
+    Board::GetInstance().OnAudioOutputRequested();
+    ESP_LOGI(TAG, "[wake] local prompt, opening channel");
+#endif
     if (!protocol_->IsAudioChannelOpened()) {
         // Schedule to let the state change be processed first (UI update),
         // then continue with OpenAudioChannel which may block for ~1 second
@@ -1278,7 +1357,7 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
     }
 
     ESP_LOGI(TAG, "Wake word detected: %s", wake_word.c_str());
-#if CONFIG_SEND_WAKE_WORD_DATA
+#if CONFIG_SEND_WAKE_WORD_DATA && !defined(CONFIG_BOARD_TYPE_SMART_SPEAKER_S3)
     // Encode and send the wake word data to the server
     while (auto packet = audio_service_.PopWakeWordPacket()) {
         protocol_->SendAudio(std::move(packet));
@@ -1296,6 +1375,11 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
 
 void Application::HandleStateChangedEvent() {
     DeviceState new_state = state_machine_.GetState();
+    if (wake_started_us_ && new_state != kDeviceStateListening &&
+        new_state != kDeviceStateConnecting) {
+        play_popup_on_listening_ = false;
+        wake_started_us_ = 0;
+    }
     clock_ticks_ = 0;
     listening_no_voice_seconds_ = 0;
     listening_timeout_requested_ = false;
@@ -1395,6 +1479,12 @@ void Application::ShowStartupWakeWordHint() {
         return;
     }
 
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+    // This path runs once, after activation and the first Idle wake engine start.
+    if (startup_protocol_ok_ && !(xEventGroupGetBits(event_group_) & MAIN_EVENT_ERROR)) {
+        Board::GetInstance().OnStartupReady();
+    }
+#endif
     const auto wake_words = audio_service_.GetWakeWords();
     std::string words;
     for (auto it = wake_words.begin(); it != wake_words.end(); ++it) {
@@ -1459,12 +1549,40 @@ void Application::StartListeningAudio() {
     audio_service_.EnableVoiceProcessing(true);
 
     ConfigureWakeWordForListening();
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+    // Previous queue events may have been consumed while connecting.
+    if (audio_service_.WakeCapturePending())
+        xEventGroupSetBits(event_group_, MAIN_EVENT_SEND_AUDIO);
+#endif
 
-    // Play popup sound after ResetDecoder (in EnableVoiceProcessing) has been called
-    if (play_popup_on_listening_) {
-        play_popup_on_listening_ = false;
-        audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
+    if (wake_started_us_) {
+        ESP_LOGI(TAG, "[wake] listening after %ld ms",
+                 static_cast<long>((esp_timer_get_time() - wake_started_us_) / 1000));
     }
+    TryPlayWakePrompt();
+}
+
+void Application::TryPlayWakePrompt() {
+#if CONFIG_BOARD_TYPE_SMART_SPEAKER_S3
+    if (audio_service_.WakeCapturePending())
+        return;
+#endif
+    // Both the channel and the MUX can become ready first. Consume the flag only once.
+    if (!play_popup_on_listening_ || GetDeviceState() != kDeviceStateListening ||
+        pending_listening_start_ || !audio_service_.IsAudioProcessorRunning() ||
+        !Board::GetInstance().IsAudioOutputReady()) {
+        return;
+    }
+    play_popup_on_listening_ = false;
+    if (local_control_ || (wake_started_us_ && wake_speech_started_)) {
+        ESP_LOGI(TAG, "[wake] speech already started, skipping prompt");
+        return;
+    }
+    if (wake_started_us_) {
+        ESP_LOGI(TAG, "[wake] prompt after %ld ms",
+                 static_cast<long>((esp_timer_get_time() - wake_started_us_) / 1000));
+    }
+    audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
 }
 
 void Application::ConfigureWakeWordForListening() {

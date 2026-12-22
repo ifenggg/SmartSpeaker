@@ -91,8 +91,10 @@ public:
      * affected.  These are called from the main application task, never from
      * an audio task.
      */
+    virtual void OnStartupReady() {}
     virtual void OnAudioOutputRequested() {}
     virtual void OnAudioOutputIdle() {}
+    virtual bool IsAudioOutputReady() const { return true; }
     // Optional STT interception. Return a main-task action, or empty for normal chat.
     virtual std::function<void()> MatchVoiceControl(const std::string&, const std::string&) {
         return {};

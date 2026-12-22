@@ -53,7 +53,9 @@ int Percent(Text s) {
 }
 }  // namespace
 
-bool MatchesControlReply(Text line, const char* name, uint32_t seq) {
+bool MatchesControlReply(Text line, const char* name, uint32_t seq, int* applied_volume) {
+    if (applied_volume)
+        *applied_volume = -1;
     if (!name || !seq)
         return false;
     char expected[48];
@@ -61,23 +63,40 @@ bool MatchesControlReply(Text line, const char* name, uint32_t seq) {
         std::snprintf(expected, sizeof(expected), "%s,%lu", name, static_cast<unsigned long>(seq));
     if (n <= 0 || static_cast<size_t>(n) >= sizeof(expected))
         return false;
-    if (Strip(line, {"CTRL_ACK:"}))
-        return line == expected;
+    if (Strip(line, {"CTRL_ACK:"})) {
+        if (line == expected)
+            return true;  // Original two-field ACK.
+        const Text command(name);
+        if (command != "VOL_UP" && command != "VOL_DOWN" && command != "VOL_SET")
+            return false;
+        if (!Strip(line, {expected}) || !Strip(line, {","}) || line.empty() || line.size() > 3 ||
+            line.find_first_not_of("0123456789") != Text::npos)
+            return false;
+        int value = 0;
+        for (char digit : line)
+            value = value * 10 + digit - '0';
+        if (value > 100)
+            return false;
+        if (applied_volume)
+            *applied_volume = value;
+        return true;
+    }
     if (!Strip(line, {"CTRL_ERR:"}) || !Strip(line, {expected}) || !Strip(line, {","}))
         return false;
     return !line.empty() && line.find(',') == Text::npos;
 }
 
-VoiceControl ParseVoiceControl(Text s) {
+VoiceControl ParseVoiceControl(Text s, bool question_mark) {
     // Caller has removed punctuation and whitespace. Match whole phrases except song titles.
     if (s.empty() || s.size() > 192)
         return {};
     Strip(s, {"你好小智", "小智"});
+    Strip(s, {"你能不能", "能不能", "能否", "可不可以"});
     Strip(s, {"麻烦你", "麻烦", "请你", "请"});
     Strip(s, {"帮我", "给我", "替我"});
     Strip(s, {"再"});
     Strip(s, {"把", "将"});
-    for (Text end : {"一下吧", "一下", "吧", "啊", "呀", "啦"}) {
+    for (Text end : {"可以吗", "好吗", "一下吧", "一下", "吧", "啊", "呀", "啦"}) {
         if (s.ends_with(end)) {
             s.remove_suffix(end.size());
             break;
@@ -89,7 +108,8 @@ VoiceControl ParseVoiceControl(Text s) {
         if (s.starts_with(prefix))
             return {};
     }
-    for (Text word : {"然后", "并且", "还是", "或者", "什么意思", "怎么办", "可以吗", "为什么"}) {
+    for (Text word :
+         {"然后", "并且", "还是", "或者", "什么意思", "怎么办", "可以吗", "为什么", "的时候"}) {
         if (s.find(word) != Text::npos)
             return {};
     }
@@ -98,24 +118,38 @@ VoiceControl ParseVoiceControl(Text s) {
         const char* command;
     };
     static constexpr Phrase phrases[] = {
-        {"播放", "PLAY"},          {"放歌", "PLAY"},          {"放音乐", "PLAY"},
-        {"听歌", "PLAY"},          {"放首歌", "PLAY"},        {"继续播放", "PLAY"},
-        {"继续放歌", "PLAY"},      {"恢复播放", "PLAY"},      {"继续播放音乐", "PLAY"},
-        {"音乐播放", "PLAY"},      {"打开音乐", "PLAY"},      {"音乐打开", "PLAY"},
-        {"来首歌", "PLAY"},        {"暂停", "PAUSE"},         {"暂停播放", "PAUSE"},
-        {"暂停音乐", "PAUSE"},     {"停止播放", "PAUSE"},     {"音乐暂停", "PAUSE"},
-        {"音乐关掉", "PAUSE"},     {"关掉音乐", "PAUSE"},     {"停止音乐", "PAUSE"},
-        {"暂停播放音乐", "PAUSE"}, {"停止播放音乐", "PAUSE"}, {"停", "PAUSE"},
-        {"播放下一首", "NEXT"},    {"播放上一首", "PREV"},    {"换歌", "NEXT"},
-        {"切一首", "NEXT"},        {"播放下一曲", "NEXT"},    {"播放上一曲", "PREV"},
-        {"切换下一首", "NEXT"},    {"切换上一首", "PREV"},    {"切歌", "NEXT"},
-        {"下一曲", "NEXT"},        {"下一首", "NEXT"},        {"下一首歌", "NEXT"},
-        {"切到下一曲", "NEXT"},    {"切到上一曲", "PREV"},    {"下一首音乐", "NEXT"},
-        {"上一首音乐", "PREV"},    {"换一首", "NEXT"},        {"换一首歌", "NEXT"},
-        {"换首歌", "NEXT"},        {"切到下一首", "NEXT"},    {"上一曲", "PREV"},
-        {"上一首", "PREV"},        {"上一首歌", "PREV"},      {"切回上一首", "PREV"},
-        {"切到上一首", "PREV"},    {"静音", "VOL_SET"},       {"太吵了", "VOL_DOWN"},
-        {"太小声了", "VOL_UP"},    {"太暗了", "BRIGHT_UP"},   {"太亮了", "BRIGHT_DOWN"},
+        {"切换到下一首歌", "NEXT"}, {"切换到上一首歌", "PREV"},
+        {"切换到下一首", "NEXT"},   {"切换到上一首", "PREV"},
+        {"播放下一首歌", "NEXT"},   {"播放上一首歌", "PREV"},
+        {"切到下一首歌", "NEXT"},   {"切到上一首歌", "PREV"},
+        {"继续放音乐", "PLAY"},     {"音乐暂停播放", "PAUSE"},
+        {"播放", "PLAY"},           {"放歌", "PLAY"},
+        {"放音乐", "PLAY"},         {"听歌", "PLAY"},
+        {"放首歌", "PLAY"},         {"继续播放", "PLAY"},
+        {"继续放歌", "PLAY"},       {"恢复播放", "PLAY"},
+        {"继续播放音乐", "PLAY"},   {"音乐播放", "PLAY"},
+        {"打开音乐", "PLAY"},       {"音乐打开", "PLAY"},
+        {"来首歌", "PLAY"},         {"暂停", "PAUSE"},
+        {"暂停播放", "PAUSE"},      {"暂停音乐", "PAUSE"},
+        {"停止播放", "PAUSE"},      {"音乐暂停", "PAUSE"},
+        {"音乐关掉", "PAUSE"},      {"关掉音乐", "PAUSE"},
+        {"停止音乐", "PAUSE"},      {"暂停播放音乐", "PAUSE"},
+        {"停止播放音乐", "PAUSE"},  {"停", "PAUSE"},
+        {"播放下一首", "NEXT"},     {"播放上一首", "PREV"},
+        {"换歌", "NEXT"},           {"切一首", "NEXT"},
+        {"播放下一曲", "NEXT"},     {"播放上一曲", "PREV"},
+        {"切换下一首", "NEXT"},     {"切换上一首", "PREV"},
+        {"切歌", "NEXT"},           {"下一曲", "NEXT"},
+        {"下一首", "NEXT"},         {"下一首歌", "NEXT"},
+        {"切到下一曲", "NEXT"},     {"切到上一曲", "PREV"},
+        {"下一首音乐", "NEXT"},     {"上一首音乐", "PREV"},
+        {"换一首", "NEXT"},         {"换一首歌", "NEXT"},
+        {"换首歌", "NEXT"},         {"切到下一首", "NEXT"},
+        {"上一曲", "PREV"},         {"上一首", "PREV"},
+        {"上一首歌", "PREV"},       {"切回上一首", "PREV"},
+        {"切到上一首", "PREV"},     {"静音", "VOL_SET"},
+        {"太吵了", "VOL_DOWN"},     {"太小声了", "VOL_UP"},
+        {"太暗了", "BRIGHT_UP"},    {"太亮了", "BRIGHT_DOWN"},
     };
     for (auto p : phrases) {
         if (s == p.phrase)
@@ -137,11 +171,17 @@ VoiceControl ParseVoiceControl(Text s) {
         Strip(rest, {"的"});
     }
     light = Strip(rest, {"亮度"}) || light;
-    bool volume = !light && Strip(rest, {"音乐音量", "音量", "声音"});
+    bool volume = !light && Strip(rest, {"音乐音量", "音乐声音", "音乐的声音", "音乐的音量",
+                                         "蓝牙音量", "音箱音量", "音量", "声音"});
     if (light || volume) {
         Strip(rest, {"再"});
-        Strip(rest, {"调整到", "设置为", "设置成", "调节到", "调到", "调成", "调为", "设到", "设为",
-                     "开到", "降到", "升到", "调至", "为"});
+        Strip(rest, {"稍微", "稍稍"});
+        if (volume && (rest == "太小了" || rest == "太低了"))
+            return {"VOL_UP"};
+        if (volume && (rest == "太大了" || rest == "太高了"))
+            return {"VOL_DOWN"};
+        Strip(rest, {"调整到", "设置为", "设置成", "设置到", "调节到", "调到", "调成", "调为",
+                     "设到", "设为", "开到", "降到", "升到", "调至", "为"});
         int value = Percent(rest);
         if (value >= 0)
             return {light ? "BRIGHT_SET" : "VOL_SET", value};
@@ -165,14 +205,15 @@ VoiceControl ParseVoiceControl(Text s) {
                 break;
             }
         }
-        if (rest == "大" || rest == "高" || rest == "增加" || rest == "提高" ||
+        if (rest == "大" || rest == "高" || rest == "增加" || rest == "提高" || rest == "往上调" ||
             (light ? rest == "亮" : rest == "大声"))
             return {light ? "BRIGHT_UP" : "VOL_UP"};
-        if (rest == "小" || rest == "低" || rest == "降低" || rest == "减小" ||
+        if (rest == "小" || rest == "低" || rest == "降低" || rest == "减小" || rest == "往下调" ||
             (light ? rest == "暗" : rest == "小声"))
             return {light ? "BRIGHT_DOWN" : "VOL_DOWN"};
     }
-    if (s.ends_with("吗") || s.ends_with("呢") || s.find("灯效") != Text::npos)
+    // Permit ASR punctuation on exact commands, not on open-ended song titles.
+    if (question_mark || s.ends_with("吗") || s.ends_with("呢") || s.find("灯效") != Text::npos)
         return {};
     bool requested = Strip(s, {"我想", "我要", "想"});
     if (s.starts_with("播放不了") || s.starts_with("播放失败") || s.starts_with("播放列表") ||
@@ -187,7 +228,7 @@ VoiceControl ParseVoiceControl(Text s) {
         return {"PLAY"};
     if (requested && s.starts_with("听") && s.size() > Text("听").size() &&
         s.find("故事") == Text::npos && s.find("笑话") == Text::npos &&
-        s.find("新闻") == Text::npos && !s.starts_with("听你"))
+        s.find("新闻") == Text::npos && !s.starts_with("听你") && !s.starts_with("听听你"))
         return {"PLAY"};
     if ((s.starts_with("放") || s.starts_with("听")) &&
         (s.ends_with("歌") || s.ends_with("音乐") || s.ends_with("歌曲")))

@@ -17,6 +17,7 @@ struct S3AudioLinkConfig {
     gpio_num_t tx_gpio = GPIO_NUM_9;
     gpio_num_t rx_gpio = GPIO_NUM_10;
     int baud_rate = 115200;
+    void (*on_output_ready)() = nullptr;
 };
 
 /**
@@ -65,9 +66,10 @@ public:
     /** Queue an asynchronous REQ:S3.  Returns false when a switch is busy. */
     bool RequestOwnership();
     // Only the board control worker waits for a reply, never the UART or AI task.
-    bool ExecuteControl(VoiceControl command);
+    bool ExecuteControl(VoiceControl command, int& applied_volume);
 
     /** Hooks called by the board from Application state changes. */
+    void NotifyAiReady() { ai_ready_requested_ = true; }
     void OnAudioOutputRequested();
     void OnAudioOutputIdle();
 
@@ -87,6 +89,8 @@ private:
     void HandleReleaseRequest();
     void MaybeRequestPendingOwnership();
     void ProcessLine(char* line);
+    void PollAiReady();
+    bool ProcessAiReadyAck(const char* line);
     void PollControl();
     bool ProcessControlReply(const char* line);
     void HandlePrepare(const char* seq);
@@ -116,18 +120,28 @@ private:
     struct ControlResult {
         uint32_t seq;
         bool ok;
+        int applied_volume = -1;
     };
     QueueHandle_t controls_ = nullptr;
     QueueHandle_t results_ = nullptr;
     uint32_t control_counter_ = 0;
     ControlRequest pending_control_{};
     TaskHandle_t task_handle_ = nullptr;
+    // Only the one-way startup latch crosses tasks. UART owns the transaction.
+    std::atomic<bool> ai_ready_requested_{false};
+    bool ai_ready_done_ = false;
+    uint8_t ai_ready_attempts_ = 0;
+    uint32_t ai_ready_seq_ = 0;
+    uint32_t ai_ready_sent_ms_ = 0;
+
     std::atomic<bool> initialized_{false};
 
     std::atomic<State> state_{State::Idle};
     std::atomic<Owner> owner_{Owner::Unknown};
 
     uint32_t request_seq_counter_ = 0;
+    uint32_t request_started_ms_ = 0;
+    uint8_t request_retries_ = 0;
     char request_seq_[32] = {0};
     uint32_t deadline_ms_ = 0;
     uint32_t last_status_log_ms_ = 0;
@@ -136,6 +150,7 @@ private:
     std::atomic<bool> release_requested_{false};
     std::atomic<bool> request_pending_{false};
     std::atomic<bool> audio_requested_{false};
+    std::atomic<bool> return_late_grant_{false};
 };
 
 #endif  // _S3_AUDIO_LINK_H_
