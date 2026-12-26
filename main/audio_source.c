@@ -29,6 +29,9 @@
 #include "esp_timer.h"
 
 #include "amp.h"
+#include "health.h"
+#include "sleep_policy.h"
+#include "ble_client.h"
 #include "audio_vol.h"
 #include "led_strip.h"
 #include "ui.h"
@@ -740,10 +743,15 @@ static void handle_home_key(void)
     start_switch_to_wroom("Home 键");
 }
 
+static bool sync_gain(bool force);
+static void manual_wake(void);
+static bool stale_request(const audio_evt_t *evt);
+
 static void handle_req_s3(const audio_evt_t *evt)
 {
     const char *seq = evt->seq;
     uint32_t age = now_ms() - evt->ts_ms;
+    if (stale_request(evt)) return;
     if (age >= 2500) {
         ESP_LOGW(TAG, "忽略过期 REQ:%s，排队 %" PRIu32 " ms", seq, age);
         return;
@@ -765,6 +773,10 @@ static void handle_req_s3(const audio_evt_t *evt)
     if (s_state == ST_IDLE || s_state == ST_W2W_WAIT_ACK) {
         s_req_at_ms = evt->ts_ms;
         ESP_LOGI(TAG, "REQ:%s 排队 %" PRIu32 " ms", seq, age);
+    }
+    if (s_state == ST_IDLE || s_state == ST_W2W_WAIT_ACK) {
+        manual_wake();
+        sync_gain(true);
     }
     /* 上电等 ACK_OWNER:WROOM 期间收到 REQ:S3：立即放弃本次 WROOM 握手。
      * S3 的 REQ 超时较短，不能等 ACK 窗口结束再处理。 */
@@ -1120,6 +1132,242 @@ void audio_source_on_bt_playback(bool playing)
     post_bt_event(playing ? AUDIO_EVT_BT_PLAYING : AUDIO_EVT_BT_PAUSED);
 }
 
+// BLE 回调只合并事件。快照、音源切换、渐变及恢复由 audio_src 串行执行。
+static portMUX_TYPE s_watch_lock = portMUX_INITIALIZER_UNLOCKED;
+static watch_batch_t s_batch;
+static uint32_t s_event_at[3];
+static uint16_t s_event_seq[3];
+static atomic_int s_sleep;
+static atomic_bool s_wake;
+static atomic_uint s_dim = 1000;
+static unsigned s_from = 1000, s_target = 1000;
+static uint32_t s_ramp_at, s_cutoff;
+static bool s_cut, s_have_cutoff;
+static char s_cancelled[32], s_stop_seq[32];
+static uint32_t s_stop_sent;
+
+static void send_sleep_stop(void)
+{
+    s_stop_sent = now_ms();
+    s3_link_send("SLEEP:S3,%s", s_stop_seq);
+    s3_link_send("OWNER:WROOM,%s", s_stop_seq);
+}
+
+static struct {
+    bool valid, playing, power, mute, light;
+    uint8_t volume, mode, brightness;
+    uint32_t rgb[3];
+} s_saved;
+
+bool audio_source_watch_event(int event, uint16_t seq)
+{
+    if (!s_evt_queue || event < 0 || event > WATCH_RESTORE) return false;
+    uint32_t at = now_ms();
+    portENTER_CRITICAL(&s_watch_lock);
+    if (event <= 2 && !(s_batch.states & (1u << event))) {
+        s_event_at[event] = at;
+        s_event_seq[event] = seq;
+    }
+    watch_add(&s_batch, event);
+    portEXIT_CRITICAL(&s_watch_lock);
+    return true;
+}
+
+uint8_t health_get_sleep_flag(void) { return atomic_load(&s_sleep); }
+uint16_t health_get_dim_permille(void) { return atomic_load(&s_dim); }
+
+void health_on_output_enabled(void)
+{
+    if (health_get_sleep_flag() == HEALTH_SLEEP_ASLEEP)
+        atomic_store(&s_wake, true);
+}
+
+void health_on_a2dp_connected(void) { health_on_output_enabled(); }
+void health_on_user_play(void) { health_on_output_enabled(); }
+
+static bool sync_gain(bool force)
+{
+    static uint32_t last_gain = UINT32_MAX, last_tx;
+    uint32_t gain = audio_vol_get_gain_q15();
+    uint32_t now = now_ms();
+    if (!force && gain == last_gain && now - last_tx < 500) return true;
+    if (!s3_link_send("GAIN:%lu", (unsigned long)gain)) return false;
+    last_gain = gain;
+    last_tx = now;
+    return true;
+}
+
+static void apply_dim(unsigned dim)
+{
+    if (dim == s_dim) return;
+    s_dim = dim;
+    audio_vol_set_dim_permille(dim);
+    leds_set_dim_permille(dim);
+}
+
+static void save_before_sleep(void)
+{
+    if (s_saved.valid) return;
+    s_saved.playing = bt_a2d_is_playing() || s_play_requested ||
+        (s_bt_paused_by_ai && s_bt_resume_allowed &&
+         s_resume_generation == atomic_load(&s_user_changes));
+    s_saved.power = amp_is_powered();
+    s_saved.mute = amp_is_muted();
+    s_saved.volume = audio_vol_get();
+    s_saved.light = leds_is_on();
+    s_saved.brightness = leds_get_brightness();
+    s_saved.mode = leds_get_mode();
+    leds_get_rgb(&s_saved.rgb[0], &s_saved.rgb[1], &s_saved.rgb[2]);
+    s_saved.valid = true;
+}
+
+static void reclaim_output(void)
+{
+    cancel_playback("手表睡眠联动");
+    manager_force_amp(false, true);
+    mux_enable(false);
+    if (s_prompt) {
+        bt_prompt_end();
+        s_prompt = PROMPT_NONE;
+    }
+    atomic_store(&s_connection_prompt, PROMPT_NONE);
+    atomic_store(&s_missing_prompt, false);
+    s_ready_pending = false;
+    s_cutoff = now_ms();
+    s_have_cutoff = true;
+    strlcpy(s_cancelled, s_s3_seq, sizeof(s_cancelled));
+    reset_wait();
+    reset_controls();
+    s_s3_active = s_start_sent = s_release_pending = s_boot_owner_wait = false;
+    s_owner = OWNER_WROOM;
+    s_state = ST_IDLE;
+    mux_select_wroom();
+    make_wroom_seq(s_stop_seq, sizeof(s_stop_seq));
+    send_sleep_stop();
+    s_cut = true;
+}
+
+static void release_output(void)
+{
+    atomic_store(&s_sleep, HEALTH_SLEEP_AWAKE);
+    s_target = s_from = 1000;
+    apply_dim(1000);
+    if (s_cut) {
+        s_cut = false;
+        mux_enable(true);
+        manager_set_wroom_amp_allowed(true);
+    }
+}
+
+static void manual_wake(void)
+{
+    if (!s_cut) return;
+    release_output();
+    s_saved.valid = false;
+    ESP_LOGI(TAG, "新输出请求解除睡眠锁定 SLEEP=0 snapshot=0");
+}
+
+static bool restore_output(void)
+{
+    if (!s_saved.valid) return true;
+    // 恢复的是音乐意图，不恢复已打断的小智语句。
+    if (!s_cut && (s_owner != OWNER_WROOM || s_state != ST_IDLE || s_prompt))
+        reclaim_output();
+    bool ok = leds_off();
+    for (unsigned i = 0; i < 3; ++i) leds_set_color(i, s_saved.rgb[i]);
+    leds_set_mode(s_saved.mode);
+    ok &= leds_set_brightness(s_saved.brightness);
+    audio_vol_set(s_saved.volume);
+    // 手机绝对音量由 AVRCP 独占，恢复本机设置时保留手机最新值。
+    audio_source_wroom_amp_set_mute(s_saved.mute);
+    audio_source_wroom_amp_set_power(s_saved.power);
+    release_output();
+    if (s_saved.light) ok &= leds_on();
+    ok &= amp_is_powered() == s_saved.power && amp_is_muted() == s_saved.mute;
+    ok &= sync_gain(true);
+    if (s_saved.playing && !bt_a2d_is_playing())
+        ok &= bt_media_ready() && bt_avrcp_play_remote();
+    if (!s_saved.playing && bt_a2d_is_playing()) ok &= bt_avrcp_pause_remote();
+    ui_push_bt_volume();
+    ui_push_led_switch();
+    ui_push_led_state();
+    if (ok) s_saved.valid = false;
+    return ok;
+}
+
+static void poll_watch(void)
+{
+    static uint32_t last, last_step;
+    uint32_t now = now_ms();
+    if (atomic_exchange(&s_wake, false)) manual_wake();
+    if (s_stop_seq[0] && now - s_stop_sent >= 1000) send_sleep_stop();
+    if (!s_cut && s_dim != s_target && now - last_step >= 100) {
+        last_step = now;
+        apply_dim(watch_ramp(s_from, s_target, now - s_ramp_at,
+                  s_target == 1000 ? HEALTH_DIM_UP_MS : HEALTH_DIM_DOWN_MS));
+        if (s_target == 1000 && s_dim == 1000) s_saved.valid = false;
+    }
+    if (now - last < HEALTH_TICK_MS) return;
+    last = now;
+    portENTER_CRITICAL(&s_watch_lock);
+    watch_batch_t batch = s_batch;
+    int event = watch_priority(batch);
+    unsigned seq = event == WATCH_NONE ? 0 : s_event_seq[event];
+    uint32_t at = event == WATCH_NONE ? now : s_event_at[event];
+    s_batch = (watch_batch_t){0};
+    portEXIT_CRITICAL(&s_watch_lock);
+
+    if (batch.restores) {
+        bool had_snapshot = s_saved.valid;
+        bool ok = restore_output();
+        ESP_LOGI(TAG, "RESTORE %s snapshot=%d->%d SLEEP=%d local=%u AVRCP=%u",
+                 ok ? "ACK" : "ERR", had_snapshot, s_saved.valid, (int)s_sleep,
+                 (unsigned)audio_vol_get(), (unsigned)audio_vol_get_remote());
+        const char *result = ok ? "$ACK,RESTORE\r\n" : "$ERR,RESTORE\r\n";
+        for (unsigned i = 0; i < batch.restores; ++i) {
+            if (ble_client_send((uint8_t *)result, strlen(result)) != 0)
+                ESP_LOGW(TAG, "RESTORE 回执发送失败");
+        }
+    }
+    if (event == WATCH_NONE) return;
+    ESP_LOGI(TAG, "仲裁 SLEEP=%d seq=%u mask=0x%x snapshot=%d",
+             event, seq, batch.states, s_saved.valid);
+    if (event == HEALTH_SLEEP_ASLEEP) {
+        save_before_sleep();
+        reclaim_output();
+        bt_sleep();
+        if (!leds_off()) ESP_LOGE(TAG, "灯带关断失败");
+        s_target = s_from = 1000;
+        apply_dim(1000);
+        s_sleep = HEALTH_SLEEP_ASLEEP;
+        ESP_LOGI(TAG, "SLEEP=2 seq=%u 已请求暂停及收回S3 amp=%d led=%d snapshot=%d",
+                 seq, amp_is_powered(), leds_is_on(), s_saved.valid);
+        ui_push_led_switch();
+        return;
+    }
+    if (s_cut || event == s_sleep) {
+        ESP_LOGI(TAG, "SLEEP=%d seq=%u 保持当前状态=%d locked=%d snapshot=%d",
+                 event, seq, (int)s_sleep, s_cut, s_saved.valid);
+        return;
+    }
+    if (event == HEALTH_SLEEP_DROWSY) save_before_sleep();
+    s_sleep = event;
+    s_from = s_dim;
+    s_target = event == HEALTH_SLEEP_DROWSY ? HEALTH_DIM_FLOOR_PERMILLE : 1000;
+    s_ramp_at = at;
+    ESP_LOGI(TAG, "SLEEP=%d seq=%u 音量/灯带渐变 %u->%u‰ snapshot=%d",
+             event, seq, s_from, s_target, s_saved.valid);
+    if (event == HEALTH_SLEEP_AWAKE && s_dim == 1000) s_saved.valid = false;
+}
+
+static bool stale_request(const audio_evt_t *evt)
+{
+    if (s_stop_seq[0]) return true; // 等待 S3 确认旧会话已停止
+    if (s_have_cutoff && now_ms() - s_cutoff > 5000) s_have_cutoff = false;
+    return s_have_cutoff && ((int32_t)(evt->ts_ms - s_cutoff) <= 0 ||
+                             !strcmp(s_cancelled, evt->seq));
+}
+
 static void app_task(void *arg)
 {
     (void)arg;
@@ -1157,12 +1405,20 @@ static void app_task(void *arg)
             ticks = 1;
         }
 
-        if (xQueueReceive(s_evt_queue, &evt, ticks) == pdTRUE) {
+        bool received = xQueueReceive(s_evt_queue, &evt, ticks) == pdTRUE;
+        poll_watch();
+        sync_gain(false);
+        if (received && evt.type == AUDIO_EVT_STOPPED && s_stop_seq[0] &&
+            !strcmp(evt.seq, s_stop_seq)) {
+            s_stop_seq[0] = 0;
+        } else if (received && (!s_cut || evt.type == AUDIO_EVT_REQ_S3)) {
             handle_event(&evt);
         }
         s3_link_flush_busy();
-        on_tick();
-        pump_prompt();
+        if (!s_cut) {
+            on_tick();
+            pump_prompt();
+        }
     }
 }
 
@@ -1245,7 +1501,7 @@ void audio_source_init(void)
         abort();
     }
 
-    ok = xTaskCreate(app_task, "audio_src", 4096, NULL, 5, NULL);
+    ok = xTaskCreate(app_task, "audio_src", 6144, NULL, 5, NULL);
     if (ok != pdPASS) {
         ESP_LOGE(TAG, "创建音源状态机任务失败");
         abort();

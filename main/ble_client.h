@@ -18,6 +18,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <stdbool.h>
 #include "esp_gattc_api.h"
 
 #ifdef __cplusplus
@@ -86,10 +87,10 @@ extern "C" {
  * 置 0 则只使用第一档。 */
 #define BLE_CLIENT_CONN_PROFILE_LADDER  1
 
-/* 重连退避：3s → 6s → 12s → 24s → 48s → 60s(上限)；连续失败达到上限后暂停自动重连 */
+/* 重连退避：3s → 6s → 12s → 24s → 48s → 60s(上限)；默认无限重试 */
 #define BLE_CLIENT_RECONNECT_DELAY_MIN_MS   3000
 #define BLE_CLIENT_RECONNECT_DELAY_MAX_MS   60000
-#define BLE_CLIENT_RECONNECT_MAX_FAIL       5   /* 0 = 一直重连不放弃 */
+#define BLE_CLIENT_RECONNECT_MAX_FAIL       0   /* 0 = 一直重连不放弃 */
 
 /* 本地 MTU（GATT 公共配置；与已验证例程一致取 500） */
 #define BLE_CLIENT_LOCAL_MTU            500
@@ -148,6 +149,10 @@ void ble_client_set_rx_cb(void (*cb)(uint8_t *data, uint16_t len));
  * @return 0 未连接 / 1 连接中 / 2 已连接
  */
 uint8_t ble_client_get_state(void);
+/* 仅 CCCD 写成功后非零，每次重新订阅递增。 */
+uint32_t ble_client_notify_session(void);
+/* health 拆帧后在接收回调内调用。 */
+bool ble_client_consume_ping(const char *line);
 
 /**
  * @brief 获取当前（或最近一次）连接的对端名称
@@ -156,7 +161,7 @@ uint8_t ble_client_get_state(void);
 const char *ble_client_get_peer_name(void);
 
 /**
- * @brief 手动连接（恢复自动重连、清零失败计数并立即发起扫描）
+ * @brief 手动连接（恢复自动重连并立即发起扫描）
  */
 void ble_client_connect(void);
 

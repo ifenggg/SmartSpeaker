@@ -393,7 +393,7 @@ bool s3_link_send(const char *fmt, ...)
     }
 
     s_stats.tx_lines++;
-    ESP_LOGI(TAG, "TX -> S3: %s", body);
+    if (strncmp(body, "GAIN:", 5)) ESP_LOGI(TAG, "TX -> S3: %s", body);
     return true;
 }
 

@@ -44,6 +44,8 @@ void audio_source_on_bt_playback(bool playing);
 void audio_source_wroom_amp_set_power(bool on);
 void audio_source_wroom_amp_set_mute(bool mute);
 void audio_source_wroom_amp_power_off_delayed(uint32_t delay_ms);
+/* seq=0 表示旧帧或 RESTORE。返回 true 表示已受理，执行时仍按同批优先级仲裁。 */
+bool audio_source_watch_event(int event, uint16_t seq);
 
 #ifdef __cplusplus
 }

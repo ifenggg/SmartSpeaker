@@ -313,7 +313,7 @@ bool bt_prompt_write(const uint8_t *pcm, size_t bytes, uint32_t *position)
         install_locked();
         s_temporary_tx = true;
     }
-    int32_t gain = audio_vol_prompt_gain_q15();
+    int32_t gain = audio_vol_get_gain_q15();
     unsigned step = (16000u << 16) / s_tx_rate;
     unsigned n = 0;
     for (unsigned frame = 0; frame < 240; ++frame) {
@@ -474,8 +474,8 @@ static void bt_av_hdl_a2d_evt(uint16_t event, void *p_param)
             bool first_connection = !bt_con_flag;
             bt_con_flag = 1;
             if (first_connection) audio_source_bt_connection(true);
-            /* A2DP 重连 → 解除手表睡眠(SLEEP=2)锁定，恢复功放与灯带 */
-            health_on_a2dp_connected();
+            /* A2DP 重连解除睡眠锁定，不强制开灯。 */
+            if (first_connection) health_on_a2dp_connected();
             if(ui_get_page() == UI_PAGE_BT)
                 ui_push_bt_conn_state();
         } 
@@ -489,6 +489,7 @@ static void bt_av_hdl_a2d_evt(uint16_t event, void *p_param)
     case ESP_A2D_AUDIO_STATE_EVT: {
         a2d = (esp_a2d_cb_param_t *)(p_param);
         ESP_LOGI(BT_AV_TAG, "A2DP 音频状态: %s", s_a2d_audio_state_str[a2d->audio_stat.state]);
+        bool was_playing = bt_a2d_is_playing();
         s_audio_state = a2d->audio_stat.state;
         /* 播放/暂停图标只在屏幕停在蓝牙页时推送（切页后由 ui 层补发） */
         if (ui_get_page() == UI_PAGE_BT) {
@@ -498,6 +499,7 @@ static void bt_av_hdl_a2d_evt(uint16_t event, void *p_param)
         if (ESP_A2D_AUDIO_STATE_STARTED == a2d->audio_stat.state) {
             s_pkt_cnt = 0;
             audio_source_on_bt_started();
+            if (!was_playing) health_on_output_enabled();
             audio_source_wroom_amp_set_power(true);            // 音频开始 → 唤醒功放
             audio_source_wroom_amp_set_mute(audio_vol_get() == 0);    // 音量联动：本机音量=0→静音
         } else {

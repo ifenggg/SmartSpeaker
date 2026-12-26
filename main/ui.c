@@ -851,7 +851,7 @@ void ui_push_bt_track_text(const char *title, const char *artist)
  * ===================================================================== */
 static void cmd_led_on(void)
 {
-    leds_on();                  /* 点亮并恢复保存的 RGB（上电首次 = 50,50,50） */
+    if (leds_on()) health_on_output_enabled();
     ui_push_led_switch();       /* n0.val=1 */
     ui_push_led_state();        /* 每次打开都要把 RGB 数值发给屏幕刷新三色条 */
     ESP_LOGI(TAG, "串口屏：灯带已开");

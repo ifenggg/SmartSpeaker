@@ -101,7 +101,7 @@ void leds_get_rgb(uint32_t *r, uint32_t *g, uint32_t *b);   /* 当前保存的�
 
 /**
  * @brief 设置亮度系数（千分比，1000 = 不减弱）
- * @param permille 0~1000；睡眠联动用（SLEEP=1 时逐级降到 100 = 10%）
+ * @param permille 0~1000；睡眠联动的目标值由 HEALTH_DIM_FLOOR_PERMILLE 指定
  * @note  系数在"发送灯珠数据前"乘到像素上，**不改变保存的 RGB**，
  *        所以串口屏三色条显示的仍是用户设定的颜色；灯效也一并变暗。
  */

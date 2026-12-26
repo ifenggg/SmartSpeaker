@@ -1,16 +1,4 @@
-/**
- * @file health.c
- * @brief 手表健康数据：帧重组与解析、NVS 掉电保存、health 页刷新、睡眠标志联动
- *
- * 协议与行为约定见 health.h 顶部说明。这里记录几个实现要点：
- *   1. BLE 回调（蓝牙协议栈上下文）里**只做轻活**：按 \r\n 重组整帧、拆 key=value、
- *      更新 RAM、置"有新数据/待落盘/睡眠标志变化"标志；
- *      耗时的 NVS 落盘、串口推送、AVRCP/功放/灯带动作用 1 秒节拍任务完成。
- *   2. NVS 只保存上屏用的 4 个值（HR/SPO2/STEP/ST）+ 一个"曾经收到过帧"的标志；
- *      SLEEP 标志按约定不持久化，T/H/P 只留 RAM。写入节流 ≥60 秒（帧间隔 1 分钟）。
- *   3. 睡眠减弱用"独立系数"（audio_vol / led_strip 各一个千分比系数），
- *      不改用户设置的音量值与保存的 RGB —— 屏幕上的音量条/三色条仍是用户值。
- */
+/* 手表 BLE 数据接收、缓存、持久化与页面刷新。 */
 #include "health.h"
 
 #include <stdio.h>
@@ -28,18 +16,15 @@
 #include "ui.h"             /* ui_get_page */
 #include "power.h"          /* 整机休眠：手表 BLE 数据回传算活动 */
 #include "ble_client.h"     /* ble_client_get_state / ble_client_send / ble_client_set_rx_cb */
-#include "bt_app_core.h"    /* bt_sleep（AVRCP 暂停 + 关功放） */
-#include "amp.h"
-#include "audio_source.h"            /* amp_set_power */
-#include "led_strip.h"      /* leds_on / leds_off / leds_set_dim_permille */
-#include "audio_vol.h"      /* audio_vol_set_dim_permille */
+#include "sleep_policy.h"
+#include "audio_source.h"
 
 static const char *TAG = "HEALTH";
 
 /* =====================================================================
  * 整机休眠口径：手表回传怎么算"活动"（对应 power.h 的活动源②）
  * ---------------------------------------------------------------------
- *   1 = 任意 BLE notify 都算（含单独 SLEEP 帧、心跳）—— **当前采用**；
+ *   1 = 完整手表帧都算（含 SLEEP，排除 PING 回显）—— **当前采用**；
  *   0 = 只有真正的传感器数据帧（$DATA，带 T=/HR=/STEP= 等字段）才算。
  *
  * 为什么留这个开关：按 health.h 的协议说明，只要 BLE 连接着，手表**随时**会推 SLEEP。
@@ -65,11 +50,6 @@ static struct {
     int  st_deci;       /* 睡眠时长，单位 0.1 小时（保留 1 位小数） */
 } s_store;
 
-/* 不上屏的字段：仅 RAM（协议要求"解析并保存但不需要写进 NVS"） */
-static float s_temp;        /* 温度 ℃ */
-static int   s_humi;        /* 湿度 %RH */
-static float s_press;       /* 气压 hPa */
-
 /* ============================ 内部状态 ============================ */
 static char   s_line[HEALTH_LINE_MAX];      /* 行重组缓冲 */
 static size_t s_line_len;
@@ -79,36 +59,14 @@ static bool   s_nvs_dirty;          /* 有变更待落盘 */
 static uint32_t s_nvs_last_ms;      /* 上次落盘时刻（0=还没写过，允许立即写） */
 static bool   s_stop_pending;       /* $END 没发出去（链路不在），连上后补发 */
 
-/* 睡眠标志状态机 */
-static uint8_t  s_sleep_flag = HEALTH_SLEEP_AWAKE;   /* 最近一次收到的标志 */
-static bool     s_sleep_pending_valid = false;
-static uint8_t  s_sleep_pending;
-static bool     s_sleep_locked = false;             /* SLEEP=2 锁定中 */
-
-/* 减弱系数斜坡 */
-typedef enum {
-    DIM_IDLE = 0,
-    DIM_DOWN,       /* 向 10% 走（1 秒一个台阶，共 60 步） */
-    DIM_UP,         /* 向 100% 走（1 秒一个台阶，共 3 步） */
-} dim_mode_t;
-
-static dim_mode_t s_dim_mode = DIM_IDLE;
-static uint16_t   s_dim = 1000;         /* 当前系数（千分比） */
-static uint16_t   s_dim_applied = 1000; /* 已经下发给 audio/led 的值 */
-
-/* 链路状态轮询 */
 static uint8_t s_ble_state_prev = 0xFF;
 
-#define DIM_STEP_DOWN   ((1000 - HEALTH_DIM_FLOOR_PERMILLE) / (HEALTH_DIM_DOWN_MS / HEALTH_TICK_MS))
-#define DIM_STEP_UP     ((1000 - HEALTH_DIM_FLOOR_PERMILLE) / (HEALTH_DIM_UP_MS  / HEALTH_TICK_MS))
-
-/* ============================ 工具 ============================ */
 static void health_task(void *arg);
 
 /** 把一个浮点睡眠时长（小时）转成 0.1 小时整数，超范围视为无效 */
 static int st_to_deci(float hours)
 {
-    if (hours <= 0.0f || hours > 24.0f) {
+    if (!isfinite(hours) || hours <= 0.0f || hours > 24.0f) {
         return 0;
     }
     int deci = (int)(hours * 10.0f + 0.5f);
@@ -125,7 +83,8 @@ static int clamp_range(int v, int lo, int hi)
 }
 
 /* ============================ NVS ============================ */
-#define HEALTH_NVS_NS   "health"
+// 旧缓存可能包含模拟数据，保留旧命名空间但不将其当作实测值显示。
+#define HEALTH_NVS_NS   "health_real"
 
 static void health_nvs_load(void)
 {
@@ -192,233 +151,122 @@ static void health_nvs_flush_if_due(void)
     }
 }
 
-/* =====================================================================
- * 演示补数：收到心率时，把"血氧 / 步数 / 睡眠"也一并填出来
- * ---------------------------------------------------------------------
- * 背景：手表端 SPO2/STEP/ST 目前有 bug，只有心率能上报；演示时需要四项都上屏。
- * 触发：**本帧收到有效心率**（非 0，协议有效范围 30~200）。
- * 口径（都在 health.h 协议规定的有效范围内，且不会来回乱跳）：
- *   · 血氧：96~99%（用心率做基准 + 少量随机，同一份心率下数值稳定）
- *   · 步数：当天累计值——首次给 3000~6000 的起点，之后每次收到心率小幅增加（不倒退）
- *   · 睡眠：6.0~8.5 小时，首次确定后保持不变（同一天的睡眠时长不该反复变）
- * 真值优先：某个字段一旦收到过**真实有效值**，就不再模拟它（手表修好后自动生效）。
- * 与真实数据一致：模拟值同样置 s_nvs_dirty（按 60 秒节流落盘）、同样参与上屏刷新。
- * 关闭模拟：把 HEALTH_SIMULATE_WHEN_HR 改成 0 即可（函数与调用点都保留，只是空转）。
- * ===================================================================== */
-#define HEALTH_SIMULATE_WHEN_HR       1
+static watch_history_t s_history; // 仅由 BLE 接收回调访问
 
-#define HEALTH_SIM_SPO2_MIN           96
-#define HEALTH_SIM_SPO2_MAX           99
-#define HEALTH_SIM_STEP_BASE_MIN      3000
-#define HEALTH_SIM_STEP_BASE_MAX      6000
-#define HEALTH_SIM_STEP_INC_MIN       5     /* 每次收到心率至少增加这么多步 */
-#define HEALTH_SIM_STEP_INC_MAX       40
-#define HEALTH_SIM_ST_MIN_DECI        60    /* 6.0 小时（单位 0.1 小时） */
-#define HEALTH_SIM_ST_MAX_DECI        85    /* 8.5 小时 */
-
-/* 是否收到过对应字段的真实有效值（收到过就不再模拟该字段） */
-static bool s_real_spo2, s_real_step, s_real_st;
-
-/* 简易线性同余随机：够用，且不引入 rand()/srand() 的全局状态 */
-static uint32_t s_sim_rand = 0x5A5A1234u;
-
-static uint32_t health_sim_rand(void)
+static void sleep_reply(const char *args, bool ok)
 {
-    s_sim_rand = s_sim_rand * 1103515245u + 12345u;
-    return (s_sim_rand >> 16) & 0x7FFFu;
+    char reply[32];
+    int n = snprintf(reply, sizeof(reply), "$%s,SLEEP,%s\r\n", ok ? "ACK" : "ERR", args);
+    if (n < 0 || n >= (int)sizeof(reply)) return;
+    int rc = ble_client_send((uint8_t *)reply, (uint16_t)n);
+    if (rc) ESP_LOGW(TAG, "SLEEP 回执发送失败 args=%s rc=%d", args, rc);
 }
 
-static void health_simulate_others(void)
-{
-    if (!HEALTH_SIMULATE_WHEN_HR) {
-        return;                     /* 编译期常量：关闭时整段会被优化掉 */
-    }
-
-    /* ① 血氧 96~99% */
-    if (!s_real_spo2) {
-        int spo2 = HEALTH_SIM_SPO2_MIN + (int)(s_store.hr % 3) + (int)(health_sim_rand() % 2);
-        if (spo2 > HEALTH_SIM_SPO2_MAX) {
-            spo2 = HEALTH_SIM_SPO2_MAX;
-        }
-        if (spo2 != s_store.spo2) {
-            s_store.spo2 = spo2;
-            s_nvs_dirty = true;
-        }
-    }
-
-    /* ② 步数：当天累计，首次给起点，之后小幅增加 */
-    if (!s_real_step) {
-        int step;
-        if (s_store.step <= 0) {
-            step = HEALTH_SIM_STEP_BASE_MIN
-                 + (int)(health_sim_rand() % (HEALTH_SIM_STEP_BASE_MAX - HEALTH_SIM_STEP_BASE_MIN + 1));
-        } else {
-            step = s_store.step + HEALTH_SIM_STEP_INC_MIN
-                 + (int)(health_sim_rand() % (HEALTH_SIM_STEP_INC_MAX - HEALTH_SIM_STEP_INC_MIN + 1));
-        }
-        if (step > 65535) {
-            step = 65535;
-        }
-        if (step != s_store.step) {
-            s_store.step = step;
-            s_nvs_dirty = true;
-        }
-    }
-
-    /* ③ 睡眠时长：只在第一次模拟时确定（6.0~8.5 小时） */
-    if (!s_real_st && s_store.st_deci <= 0) {
-        s_store.st_deci = HEALTH_SIM_ST_MIN_DECI
-                        + (int)(health_sim_rand() % (HEALTH_SIM_ST_MAX_DECI - HEALTH_SIM_ST_MIN_DECI + 1));
-        s_nvs_dirty = true;
-    }
-}
-
-/* ============================ 帧解析 ============================ */
-/** 按 key=value 应用一个字段（大小写不敏感；未知 key 忽略） */
-static void health_apply_kv(const char *key, const char *val, bool *sensor_seen, bool *hr_seen)
-{
-    if (strcasecmp(key, "T") == 0) {
-        float f = strtof(val, NULL);
-        /* 协议：0 为无效值；有效范围 -10~50 ℃ */
-        s_temp = (f != 0.0f && f >= -10.0f && f <= 50.0f) ? f : 0.0f;
-        *sensor_seen = true;
-    } else if (strcasecmp(key, "H") == 0) {
-        s_humi = clamp_range(atoi(val), 1, 100);
-        *sensor_seen = true;
-    } else if (strcasecmp(key, "HR") == 0) {
-        int v = clamp_range(atoi(val), 30, 200);
-        if (v != s_store.hr) { s_store.hr = v; s_nvs_dirty = true; }
-        *sensor_seen = true;
-        /* 有效心率（非 0）→ 标记本帧"收到心率"，也是演示补数的触发条件 */
-        if (v != 0) *hr_seen = true;
-    } else if (strcasecmp(key, "SPO2") == 0) {
-        int v = clamp_range(atoi(val), 1, 100);
-        if (v != 0) s_real_spo2 = true;     /* 收到过真血氧 → 不再模拟这一项 */
-        if (v != s_store.spo2) { s_store.spo2 = v; s_nvs_dirty = true; }
-        *sensor_seen = true;
-    } else if (strcasecmp(key, "STEP") == 0) {
-        int v = clamp_range(atoi(val), 1, 65535);
-        if (v != 0) s_real_step = true;     /* 收到过真步数 → 不再模拟这一项 */
-        if (v != s_store.step) { s_store.step = v; s_nvs_dirty = true; }
-        *sensor_seen = true;
-    } else if (strcasecmp(key, "P") == 0) {
-        float f = strtof(val, NULL);
-        /* 协议：0 为无效值；有效范围 300~1100 hPa */
-        s_press = (f != 0.0f && f >= 300.0f && f <= 1100.0f) ? f : 0.0f;
-        *sensor_seen = true;
-    } else if (strcasecmp(key, "SLEEP") == 0) {
-        int v = atoi(val);
-        if (v == HEALTH_SLEEP_AWAKE || v == HEALTH_SLEEP_DROWSY || v == HEALTH_SLEEP_ASLEEP) {
-            s_sleep_pending = (uint8_t)v;
-            s_sleep_pending_valid = true;
-        }
-    } else if (strcasecmp(key, "ST") == 0) {
-        int deci = st_to_deci(strtof(val, NULL));
-        if (deci != 0) s_real_st = true;    /* 收到过真睡眠时长 → 不再模拟这一项 */
-        if (deci != s_store.st_deci) { s_store.st_deci = deci; s_nvs_dirty = true; }
-        *sensor_seen = true;
-    }
-}
-
-/** 处理一整行（找到 $DATA, 或独立睡眠帧） */
 static void health_handle_line(char *line)
 {
-    bool sensor_seen = false;
-    bool hr_seen = false;           /* 本帧是否收到有效心率（演示补数的触发条件） */
-    const char *p;
-
-    /* 允许带前导空白/噪声 */
-    p = strchr(line, '$');
-    if (p == NULL) {
-        return;                     /* 不是本模块的帧，忽略 */
+    int cmd = watch_command(line);
+    if (cmd != WATCH_NONE) {
+        audio_source_watch_event(cmd, 0);
+        return;
     }
-    p++;
+    if (!strncmp(line, "$SLEEP,", 7)) {
+        uint16_t seq;
+        const char *args = line + 7;
+        if (!watch_numbered(line, &cmd, &seq)) {
+            // 只回显可辨认的数值字段，避免回显任意串口文本。
+            const char *comma = strchr(args, ',');
+            if (comma && comma > args && comma[1] && comma - args <= 2 &&
+                strlen(comma + 1) <= 5 && strspn(args, "0123456789") == (size_t)(comma - args) &&
+                strspn(comma + 1, "0123456789") == strlen(comma + 1))
+                sleep_reply(args, false);
+            ESP_LOGW(TAG, "非法 SLEEP 帧 %.24s", line);
+            return;
+        }
+        bool duplicate = watch_seen(&s_history, cmd, seq);
+        bool ok = duplicate || audio_source_watch_event(cmd, seq);
+        if (ok && !duplicate) watch_remember(&s_history, cmd, seq);
+        sleep_reply(args, ok);
+        ESP_LOGI(TAG, "SLEEP=%d seq=%u duplicate=%d %s", cmd, (unsigned)seq,
+                 duplicate, ok ? "ACK" : "ERR");
+        return;
+    }
+    if (strncmp(line, HEALTH_FRAME_HEAD, sizeof(HEALTH_FRAME_HEAD) - 1)) return;
 
-    if (strncmp(p, "DATA,", 5) == 0) {
-        p += 5;                     /* 跳过帧头 */
-    } else if (strncasecmp(p, "SLEEP", 5) == 0) {
-        /* 独立睡眠帧：$SLEEP,1 / $SLEEP=1 */
-        const char *v = p + 5;
-        while (*v == ',' || *v == '=' || *v == ' ') v++;
-        int val = atoi(v);
-        if (val == HEALTH_SLEEP_AWAKE || val == HEALTH_SLEEP_DROWSY || val == HEALTH_SLEEP_ASLEEP) {
-            s_sleep_pending = (uint8_t)val;
-            s_sleep_pending_valid = true;
-            ESP_LOGI(TAG, "收到独立睡眠帧: SLEEP=%d", val);
+    bool seen = false;
+    char *save = NULL;
+    for (char *tok = strtok_r(line + sizeof(HEALTH_FRAME_HEAD) - 1, ",", &save);
+         tok; tok = strtok_r(NULL, ",", &save)) {
+        char *val = strchr(tok, '=');
+        if (!val) continue;
+        *val++ = 0;
+        int *field;
+        int value;
+        if (!strcmp(tok, "HR")) {
+            field = &s_store.hr;
+            value = clamp_range(atoi(val), 30, 200);
+        } else if (!strcmp(tok, "SPO2")) {
+            field = &s_store.spo2;
+            value = clamp_range(atoi(val), 1, 100);
+        } else if (!strcmp(tok, "STEP")) {
+            field = &s_store.step;
+            value = clamp_range(atoi(val), 0, 65535);
+        } else if (!strcmp(tok, "ST")) {
+            field = &s_store.st_deci;
+            value = st_to_deci(strtof(val, NULL));
         } else {
-            ESP_LOGW(TAG, "独立睡眠帧格式无法识别: \"%s\"", line);
+            continue; // 即使旧 DATA 带 SLEEP 字段也不执行
         }
-        return;
-    } else {
-        ESP_LOGW(TAG, "收到未识别的帧（原样打印，便于对齐协议）: \"%s\"", line);
-        return;
-    }
-
-    /* 把内容按逗号切开，每段再按 '=' 切成 key/value */
-    char *save1 = NULL;
-    for (char *tok = strtok_r((char *)p, ",", &save1); tok != NULL;
-         tok = strtok_r(NULL, ",", &save1)) {
-        char *eq = strchr(tok, '=');
-        if (eq == NULL) {
-            continue;               /* 没有等号：跳过（容忍格式噪声） */
-        }
-        *eq = '\0';
-        const char *key = tok;
-        const char *val = eq + 1;
-        while (*key == ' ') key++;
-        while (*val == ' ') val++;
-        health_apply_kv(key, val, &sensor_seen, &hr_seen);
-    }
-
-    /* 演示补数：本帧收到有效心率 → 把血氧/步数/睡眠也填成合理值（详见函数顶部说明）。
-     * 放在 has_data/落盘之前：模拟值与真实数据走同一条通路（NVS 节流落盘 + health 页刷新）。 */
-    if (hr_seen) {
-        health_simulate_others();
-    }
-
-    if (sensor_seen) {
-        s_store.has_data = true;
-        s_new_frame = true;
-        if (!HEALTH_ACTIVITY_ANY_NOTIFY) {
-            /* 口径 0：只有真正的传感器数据帧才算"手表有数据回传" */
-            power_note_activity(POWER_SRC_WATCH);
+        seen = true;
+        if (*field != value) {
+            *field = value;
+            s_nvs_dirty = true;
         }
     }
-
-    ESP_LOGI(TAG, "数据帧: T=%.1f℃ H=%d%% HR=%d SPO2=%d STEP=%d P=%.1fhPa SLEEP=%d ST=%.1fh",
-             s_temp, s_humi, s_store.hr, s_store.spo2, s_store.step, s_press,
-             s_sleep_pending_valid ? (int)s_sleep_pending : (int)s_sleep_flag,
-             s_store.st_deci / 10.0f);
+    if (!seen) return;
+    if (!s_store.has_data) s_nvs_dirty = true;
+    s_store.has_data = true;
+    s_new_frame = true;
+    if (!HEALTH_ACTIVITY_ANY_NOTIFY) power_note_activity(POWER_SRC_WATCH);
 }
 
-/** BLE 通知回调：按 \r\n 重组整帧 */
 void health_on_ble_frame(uint8_t *data, uint16_t len)
 {
-    /* 整机休眠判据之一：手表只要回传了数据就算活动（口径见文件顶部的
-     * HEALTH_ACTIVITY_ANY_NOTIFY；当前 = 任意 notify 都算，含 SLEEP 帧与心跳）。
-     * 本回调跑在蓝牙协议栈回调上下文里，只写一个时间戳，绝不做重活。 */
-    if (HEALTH_ACTIVITY_ANY_NOTIFY && len > 0) {
-        power_note_activity(POWER_SRC_WATCH);
+    static bool discard;
+    static uint32_t rx_session;
+    uint32_t session = ble_client_notify_session();
+    if (rx_session != session) {
+        // 不跨连接拼半帧。指令去重记录独立保留。
+        s_line_len = 0;
+        discard = false;
+        watch_reconnect(&s_history);
+        rx_session = session;
     }
-
     for (uint16_t i = 0; i < len; i++) {
         char c = (char)data[i];
 
+        if (discard) {
+            if (c == '\n') discard = false;
+            continue;
+        }
         if (c == '\r') {
             continue;               /* 帧尾的 \r 丢弃，用 \n 收尾 */
         }
         if (c == '\n') {
             if (s_line_len > 0) {
                 s_line[s_line_len] = '\0';
-                health_handle_line(s_line);
+                if (!ble_client_consume_ping(s_line)) {
+                    if (HEALTH_ACTIVITY_ANY_NOTIFY) power_note_activity(POWER_SRC_WATCH);
+                    health_handle_line(s_line);
+                }
                 s_line_len = 0;
             }
             continue;
         }
-        if (s_line_len < sizeof(s_line) - 1) {
+        if (c && s_line_len < sizeof(s_line) - 1) {
             s_line[s_line_len++] = c;
         } else {
-            s_line_len = 0;         /* 超长：丢弃重来，避免半帧误判 */
+            s_line_len = 0;
+            discard = true; // 丢弃至换行，避免把残片误判为睡眠指令
             ESP_LOGW(TAG, "帧过长，已丢弃");
         }
     }
@@ -508,110 +356,6 @@ void health_stop_stream(void)
     s_stop_pending = (r != 0);
 }
 
-/* ============================ 减弱系数斜坡 ============================ */
-static void health_dim_apply(void)
-{
-    if (s_dim == s_dim_applied) {
-        return;
-    }
-    s_dim_applied = s_dim;
-    audio_vol_set_dim_permille(s_dim);      /* 音量减弱（不改变用户设定值） */
-    leds_set_dim_permille(s_dim);           /* 灯带亮度减弱（不改变保存的 RGB） */
-    ESP_LOGD(TAG, "减弱系数 → %u‰", (unsigned)s_dim);
-}
-
-static void health_ramp_tick(void)
-{
-    if (s_dim_mode == DIM_DOWN) {
-        if (s_dim > HEALTH_DIM_FLOOR_PERMILLE) {
-            s_dim = (s_dim >= HEALTH_DIM_FLOOR_PERMILLE + DIM_STEP_DOWN)
-                    ? (uint16_t)(s_dim - DIM_STEP_DOWN) : HEALTH_DIM_FLOOR_PERMILLE;
-        } else {
-            s_dim_mode = DIM_IDLE;          /* 已到 10%：保持 */
-        }
-        health_dim_apply();
-    } else if (s_dim_mode == DIM_UP) {
-        if (s_dim < 1000) {
-            s_dim = (uint16_t)((s_dim + DIM_STEP_UP > 1000) ? 1000 : (s_dim + DIM_STEP_UP));
-        } else {
-            s_dim_mode = DIM_IDLE;          /* 已回到 100% */
-        }
-        health_dim_apply();
-    }
-}
-
-/* ============================ 睡眠标志 ============================ */
-static void health_apply_sleep_pending(void)
-{
-    if (!s_sleep_pending_valid) {
-        return;
-    }
-    s_sleep_pending_valid = false;
-    s_sleep_flag = s_sleep_pending;
-
-    /* SLEEP=2：暂停 + 关功放 + 关灯带 + 锁定（已锁定则保持，不重复动作） */
-    if (s_sleep_flag == HEALTH_SLEEP_ASLEEP) {
-        if (s_sleep_locked) {
-            ESP_LOGI(TAG, "SLEEP=2（已处于锁定状态，保持）");
-            return;
-        }
-        s_sleep_locked = true;
-        s_dim_mode = DIM_IDLE;
-        s_dim = 1000;                       /* 系数归位：解锁后即为用户设定 */
-        health_dim_apply();
-        bt_sleep();                         /* AVRCP 暂停 + 关功放 */
-        leds_off();                         /* 关灯带 */
-        ESP_LOGW(TAG, "手表报告睡眠(2) → 暂停音乐、关功放与灯带；"
-                      "锁定至 A2DP 重连或用户按播放");
-        return;
-    }
-
-    /* 锁定期间：0/1 不自动恢复（但用户手动操作始终有效） */
-    if (s_sleep_locked) {
-        ESP_LOGI(TAG, "SLEEP=%u 但当前处于睡眠锁定，忽略自动恢复", s_sleep_flag);
-        return;
-    }
-
-    if (s_sleep_flag == HEALTH_SLEEP_DROWSY) {
-        s_dim_mode = DIM_DOWN;              /* 收到 1 不重启斜坡：继续降 / 保持 */
-        ESP_LOGI(TAG, "手表报告准备入睡(1) → 音量与灯带在 %d 秒内线性降到 %d‰",
-                 HEALTH_DIM_DOWN_MS / 1000, HEALTH_DIM_FLOOR_PERMILLE);
-    } else {
-        if (s_dim < 1000) {
-            s_dim_mode = DIM_UP;            /* 3 秒内线性升回 100% */
-            ESP_LOGI(TAG, "手表报告清醒(0) → 音量与灯带在 %d 秒内线性回到 100%%",
-                     HEALTH_DIM_UP_MS / 1000);
-        } else {
-            s_dim_mode = DIM_IDLE;
-        }
-    }
-}
-
-static void health_unlock(const char *why)
-{
-    if (!s_sleep_locked) {
-        return;
-    }
-    s_sleep_locked = false;
-    s_dim_mode = DIM_IDLE;
-    s_dim = 1000;
-    health_dim_apply();
-    leds_on();                              /* 恢复灯带（保存的 RGB / 原灯效） */
-    audio_source_wroom_amp_set_power(true);                    /* 恢复功放（音乐由 btpla / A2DP 侧负责） */
-    ESP_LOGW(TAG, "睡眠锁定已解除（%s）→ 音量与灯带恢复正常", why);
-}
-
-void health_on_a2dp_connected(void)
-{
-    health_unlock("A2DP 重连");
-}
-
-void health_on_user_play(void)
-{
-    health_unlock("用户按播放");
-}
-
-/* ============================ 链路轮询 ============================ */
 static void health_link_tick(void)
 {
     uint8_t st = ble_client_get_state();
@@ -636,8 +380,6 @@ static void health_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(HEALTH_TICK_MS));
 
         health_link_tick();             /* 链路状态（补发 $END / 重新请求） */
-        health_apply_sleep_pending();   /* 睡眠标志动作（暂停/关断/斜坡） */
-        health_ramp_tick();             /* 减弱系数步进 */
         health_nvs_flush_if_due();      /* NVS 落盘（节流） */
 
         if (s_new_frame && ui_get_page() == UI_PAGE_HEALTH) {
@@ -655,8 +397,6 @@ void health_init(void)
     /* 注册 BLE 接收回调（手表数据从这里进来） */
     ble_client_set_rx_cb(health_on_ble_frame);
 
-    s_dim = 1000;
-    s_dim_applied = 1000;
     s_ble_state_prev = ble_client_get_state();
 
     xTaskCreate(health_task, "health_task", 1024 * 4, NULL, 5, NULL);
@@ -664,15 +404,4 @@ void health_init(void)
 
     ESP_LOGI(TAG, "健康数据模块就绪（NVS %s，减弱系数 1000‰）",
              s_store.has_data ? "已载入" : "为空");
-}
-
-/* ============================ 查询接口 ============================ */
-uint8_t health_get_sleep_flag(void)
-{
-    return s_sleep_flag;
-}
-
-uint16_t health_get_dim_permille(void)
-{
-    return s_dim;
 }

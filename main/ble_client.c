@@ -13,11 +13,13 @@
  *   - 先停扫描、等 SCAN_STOP_COMPLETE 事件后再发起连接，避免控制器在扫描未释放时建链失败；
  *   - 连接参数（地址类型、本地地址类型、interval、timeout）全部显式指定，不依赖默认值；
  *   - GAP 事件由 ble_gap.c 统一分发（Bluedroid 只允许注册一个 GAP 回调）；
- *   - 异常断开/失败走同一套清理逻辑，重连采用指数退避，连续失败到上限后暂停（可手动重连）；
+ *   - 异常断开/失败走同一套清理逻辑，重连采用指数退避，最长退避 60 秒；
  *   - 不再打印每个扫描结果，只在命中目标时打印一行关键信息（名称/地址/类型/RSSI/长度）。
  */
 #include <string.h>
 #include <stdio.h>
+#include "nvs.h"
+#include <stdatomic.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/timers.h"
@@ -39,6 +41,7 @@ static const char *TAG = "ble_client";
  * --------------------------------------------------------------------- */
 typedef enum {
     BLE_C_STATE_IDLE = 0,       /* 未连接（空闲） */
+    BLE_C_STATE_SETUP,
     BLE_C_STATE_SCANNING,       /* 扫描中 */
     BLE_C_STATE_CONNECTING,     /* 连接中（含服务发现 / 使能通知） */
     BLE_C_STATE_CONNECTED,      /* 已连接，Notify 已使能 */
@@ -53,7 +56,7 @@ typedef enum {
 static SemaphoreHandle_t s_state_mtx = NULL;   /* 保护跨任务共享状态 */
 static esp_gatt_if_t    s_gattc_if = ESP_GATT_IF_NONE;
 static uint16_t         s_conn_id = 0;
-static ble_c_state_t    s_state = BLE_C_STATE_IDLE;
+static _Atomic ble_c_state_t s_state = BLE_C_STATE_IDLE;
 static bool             s_auto_reconnect = true;   /* 是否自动重连（手动断开时置 false） */
 
 /* 目标设备暂存（在扫描命中时填充，等扫描真正停止后再发起连接） */
@@ -133,12 +136,94 @@ static uint8_t s_profile_idx = 0;   /* 当前使用的档位；连上后保持�
 /* 上层接收回调 */
 static void (*s_rx_cb)(uint8_t *data, uint16_t len) = NULL;
 
-/* 定时器（均一次性） */
-static TimerHandle_t s_scan_timer = NULL;
-static TimerHandle_t s_conn_timer = NULL;
-static TimerHandle_t s_reconnect_timer = NULL;
+/* 一个周期检查器，每个阶段只有一个到期时间，避免旧定时器误伤新会话。 */
+static TickType_t s_since, s_limit, s_last_ping;
+static bool s_open, s_scan_ready, s_write_rsp, s_callbacks_ready;
+static uint16_t s_ping_seq, s_pending_ping;
+static unsigned s_misses;
+static uint8_t s_peer[ESP_BD_ADDR_LEN + 1]; // 地址 + 地址类型
+static bool s_have_peer;
 
-/* 名称提示缓存 */
+static void deadline(unsigned ms)
+{
+    s_since = xTaskGetTickCount();
+    s_limit = pdMS_TO_TICKS(ms);
+}
+
+static bool preferred(const uint8_t *addr, esp_ble_addr_type_t type)
+{
+    return s_have_peer && s_peer[ESP_BD_ADDR_LEN] == type &&
+           memcmp(s_peer, addr, ESP_BD_ADDR_LEN) == 0;
+}
+
+static void peer_store(bool save)
+{
+    nvs_handle_t h;
+    if (save) {
+        if (preferred(s_target_bda, s_target_addr_type)) return;
+        memcpy(s_peer, s_target_bda, ESP_BD_ADDR_LEN);
+        s_peer[ESP_BD_ADDR_LEN] = s_target_addr_type;
+        s_have_peer = true;
+    }
+    esp_err_t err = nvs_open("watch_ble", save ? NVS_READWRITE : NVS_READONLY, &h);
+    if (err == ESP_OK) {
+        if (save) {
+            err = nvs_set_blob(h, "peer", s_peer, sizeof(s_peer));
+            if (err == ESP_OK) err = nvs_commit(h);
+        } else {
+            size_t len = sizeof(s_peer);
+            err = nvs_get_blob(h, "peer", s_peer, &len);
+            s_have_peer = err == ESP_OK && len == sizeof(s_peer);
+        }
+        nvs_close(h);
+    }
+    if (save && err != ESP_OK) ESP_LOGW(TAG, "手表地址仅保存在 RAM: %s", esp_err_to_name(err));
+}
+
+static atomic_uint s_notify_session;
+
+uint32_t ble_client_notify_session(void)
+{
+    return atomic_load(&s_notify_session);
+}
+
+static void heartbeat(void)
+{
+    deadline(2000);
+    static uint8_t frame[] = "$HB\r\n";
+    if (!ble_client_notify_session()) return;
+    // 仅写入 GATT。无需响应，不调用 power_note_activity。
+    int rc = ble_client_send(frame, sizeof(frame) - 1);
+    if (rc) ESP_LOGD(TAG, "HB 未提交 rc=%d", rc);
+}
+
+static void ping(void)
+{
+    char frame[24];
+    if (++s_ping_seq == 0) ++s_ping_seq;
+    s_pending_ping = s_ping_seq;
+    s_last_ping = xTaskGetTickCount();
+    int n = snprintf(frame, sizeof(frame), "$PING,%u\r\n", (unsigned)s_ping_seq);
+    int rc = ble_client_send((uint8_t *)frame, n);
+    if (rc) ESP_LOGW(TAG, "PING 提交失败 rc=%d", rc);
+}
+
+// health 已按换行拆帧。仅接受本轮原样回显，不向电源管理上报活动。
+bool ble_client_consume_ping(const char *line)
+{
+    if (strncmp(line, "$PING,", 6) != 0) return false;
+    char expected[24];
+    snprintf(expected, sizeof(expected), "$PING,%u", (unsigned)s_pending_ping);
+    if (s_pending_ping && strcmp(line, expected) == 0) {
+        if (s_misses || !preferred(s_target_bda, s_target_addr_type))
+            ESP_LOGI(TAG, "双向通信正常 %s", line);
+        s_pending_ping = 0;
+        s_misses = 0;
+        peer_store(true);
+    }
+    return true;
+}
+
 static uint8_t s_stranger_bda[BLE_C_STRANGER_CACHE][ESP_BD_ADDR_LEN];
 static uint8_t s_stranger_count = 0;
 
@@ -168,29 +253,8 @@ static void ble_c_query_chars(void);
 /* ---------------------------------------------------------------------
  * 状态访问（互斥保护）
  * --------------------------------------------------------------------- */
-static ble_c_state_t ble_c_state_get(void)
-{
-    ble_c_state_t st;
-    if (s_state_mtx) {
-        xSemaphoreTake(s_state_mtx, portMAX_DELAY);
-    }
-    st = s_state;
-    if (s_state_mtx) {
-        xSemaphoreGive(s_state_mtx);
-    }
-    return st;
-}
-
-static void ble_c_set_state(ble_c_state_t st)
-{
-    if (s_state_mtx) {
-        xSemaphoreTake(s_state_mtx, portMAX_DELAY);
-    }
-    s_state = st;
-    if (s_state_mtx) {
-        xSemaphoreGive(s_state_mtx);
-    }
-}
+static ble_c_state_t ble_c_state_get(void) { return s_state; }
+static void ble_c_set_state(ble_c_state_t st) { s_state = st; }
 
 /* ---------------------------------------------------------------------
  * 工具函数
@@ -411,11 +475,25 @@ static bool ble_c_link_active(void)
     return (st == BLE_C_STATE_CONNECTING) || (st == BLE_C_STATE_CONNECTED);
 }
 
-/* 开始扫描（0 = 持续扫描，由 s_scan_timer 负责超时） */
 static void ble_c_start_scan(void)
 {
-    if (ble_c_state_get() != BLE_C_STATE_IDLE) {
-        return;             /* 只在空闲状态启动扫描，避免与连接流程打架 */
+    if (!s_auto_reconnect || s_state != BLE_C_STATE_IDLE) return;
+    if (s_gattc_if == ESP_GATT_IF_NONE || !s_scan_ready) {
+        s_state = BLE_C_STATE_SETUP;
+        deadline(10000);
+        if (!s_callbacks_ready) {
+            if (ble_gap_add_handler(gap_event_handler) != ESP_OK ||
+                esp_ble_gattc_register_callback(gattc_event_handler) != ESP_OK) {
+                ble_c_fail_and_reconnect("BLE 回调注册失败");
+                return;
+            }
+            s_callbacks_ready = true;
+        }
+        esp_err_t err = s_gattc_if == ESP_GATT_IF_NONE
+            ? esp_ble_gattc_app_register(BLE_CLIENT_APP_ID)
+            : esp_ble_gap_set_scan_params(&s_scan_params);
+        if (err != ESP_OK) ble_c_fail_and_reconnect("注册应用或设置扫描参数失败");
+        return;
     }
     if (TARGET_DEV_NAME_PREFIX_ALT[0] != '\0') {
         ESP_LOGI(TAG, "开始扫描目标设备（名称 \"%s\" 或 \"%s\" / 服务 0x%04X）...",
@@ -426,22 +504,18 @@ static void ble_c_start_scan(void)
     }
     ble_c_set_state(BLE_C_STATE_SCANNING);
     s_pending_open = false;
-
-    /* 启动失败（最常见是上一轮扫描没停干净：BTM_BleScan scan already active）时不要直接放弃：
-     * 保持 SCANNING 状态并启动超时计时，仍可能收到扫描结果；到点由 scan_timer_cb
-     * 统一 stop + 重连，状态自然收敛。 */
-    esp_err_t serr = esp_ble_gap_start_scanning(0);
-    if (serr != ESP_OK) {
-        ESP_LOGW(TAG, "启动扫描返回 0x%x（多为上一轮扫描未停干净），继续等待扫描结果", serr);
+    deadline(BLE_CLIENT_SCAN_TIMEOUT_MS);
+    if (esp_ble_gap_start_scanning(0) != ESP_OK) {
+        s_scan_ready = false;
+        ble_c_fail_and_reconnect("启动扫描失败");
     }
-    xTimerStart(s_scan_timer, 0);
 }
 
-/* 统一的链路清理：停表 + 状态复位（不含重连动作） */
 static void ble_c_reset_link(void)
 {
-    xTimerStop(s_scan_timer, 0);
-    xTimerStop(s_conn_timer, 0);
+    atomic_store(&s_notify_session, 0);
+    s_pending_ping = s_misses = 0;
+    s_open = false;
     s_conn_id = 0;
     s_pending_open = false;
     s_svc_found = false;
@@ -465,12 +539,9 @@ static void ble_c_schedule_reconnect(void)
     if (s_reconnect_scheduled) {
         return;                     /* 已有一次重连在排队，避免重复 */
     }
-    if (BLE_CLIENT_RECONNECT_MAX_FAIL > 0 && s_fail_count >= BLE_CLIENT_RECONNECT_MAX_FAIL) {
-        ESP_LOGE(TAG, "已连续失败 %u 次，暂停自动重连；请确认手表是否处于可连接状态/是否被手机占用，"
-                      "排查后调用 ble_client_connect() 重新开始", (unsigned)s_fail_count);
-        return;
-    }
-
+#if BLE_CLIENT_RECONNECT_MAX_FAIL > 0
+    if (s_fail_count >= BLE_CLIENT_RECONNECT_MAX_FAIL) return;
+#endif
 #if BLE_CLIENT_CONN_PROFILE_LADDER
     /* 每失败一次换下一档连接参数（循环），自动找到对端能接受的参数 */
     if (BLE_C_PROFILE_COUNT > 1) {
@@ -489,38 +560,40 @@ static void ble_c_schedule_reconnect(void)
     if (delay > BLE_CLIENT_RECONNECT_DELAY_MAX_MS) {
         delay = BLE_CLIENT_RECONNECT_DELAY_MAX_MS;
     }
-    s_fail_count++;
+    if (s_fail_count < UINT32_MAX) ++s_fail_count;
     s_reconnect_scheduled = true;
     ESP_LOGI(TAG, "%u ms 后自动重连（已连续失败 %u 次）", (unsigned)delay, (unsigned)s_fail_count);
-    xTimerChangePeriod(s_reconnect_timer, pdMS_TO_TICKS(delay), 0);
-    xTimerStart(s_reconnect_timer, 0);
+    deadline(delay);
 }
 
-/* 失败处理：清理链路 + 排程重连 */
 static void ble_c_fail_and_reconnect(const char *why)
 {
-    if (why != NULL) {
-        ESP_LOGW(TAG, "%s", why);
+    if (s_state == BLE_C_STATE_IDLE) return;
+    if (why) ESP_LOGW(TAG, "阶段=%d %s", (int)s_state, why);
+    if (s_state == BLE_C_STATE_SCANNING || s_pending_open)
+        esp_ble_gap_stop_scanning();
+    if (s_open) {
+        // conn_id=0 也是合法连接。
+        if (s_notify_registered)
+            esp_ble_gattc_unregister_for_notify(s_gattc_if, s_target_bda, s_notify_char_handle);
+        if (esp_ble_gattc_close(s_gattc_if, s_conn_id) != ESP_OK)
+            esp_ble_gap_disconnect(s_target_bda);
+    } else if (s_state == BLE_C_STATE_CONNECTING && !s_pending_open && why) {
+        esp_ble_gap_disconnect(s_target_bda);
     }
-    uint16_t cid = s_conn_id;
     ble_c_reset_link();
-    if (cid != 0 && s_gattc_if != ESP_GATT_IF_NONE) {
-        esp_ble_gattc_close(s_gattc_if, cid);
-    }
     ble_c_schedule_reconnect();
 }
 
-/* 连接成功（Notify 已使能） */
 static void ble_c_on_connected(void)
 {
-    xTimerStop(s_conn_timer, 0);
     s_reconnect_scheduled = false;
     s_fail_count = 0;
     ble_c_set_state(BLE_C_STATE_CONNECTED);
     ESP_LOGI(TAG, "【连接成功】对端='%s'，Notify %s，写特征=0x%04X，通知特征=0x%04X"
                   "（参数档位 %u/%u: %s；conn_id=%d 地址=%02x:%02x:%02x:%02x:%02x:%02x）",
              s_target_name,
-             s_notify_registered ? "已使能" : "未使能（对端无通知特征，只能单向下发）",
+             "已使能",
              s_write_char_uuid_used, s_notify_char_handle,
              (unsigned)(s_profile_idx + 1), (unsigned)BLE_C_PROFILE_COUNT, s_profiles[s_profile_idx].name,
              s_conn_id,
@@ -623,45 +696,43 @@ static void ble_c_query_chars(void)
         if (st == ESP_GATT_OK && cnt > 0 &&
             (ch.properties & (ESP_GATT_CHAR_PROP_BIT_WRITE | ESP_GATT_CHAR_PROP_BIT_WRITE_NR))) {
             s_write_char_handle = ch.char_handle;
+            s_write_rsp = !(ch.properties & ESP_GATT_CHAR_PROP_BIT_WRITE_NR) ||
+                          (BLE_CLIENT_WRITE_WITH_RSP && (ch.properties & ESP_GATT_CHAR_PROP_BIT_WRITE));
             s_write_char_uuid_used = candidate_uuid[i];
             ESP_LOGI(TAG, "找到写特征 0x%04X: handle=0x%04x (props=0x%02x)",
                      candidate_uuid[i], s_write_char_handle, ch.properties);
         }
     }
-    if (s_write_char_handle == 0) {
-        ESP_LOGW(TAG, "未找到可写特征（0x%04X / 0x%04X / 0x%04X），本链路只能接收数据",
-                 WRITE_CHAR_UUID_PRIMARY, WRITE_CHAR_UUID_FALLBACK, WRITE_CHAR_UUID_FALLBACK2);
-    }
-
-    /* ③ 注册通知（真正的 CCCD 使能在 REG_FOR_NOTIFY_EVT 里做） */
-    if (s_notify_char_handle != 0) {
-        esp_err_t err = esp_ble_gattc_register_for_notify(s_gattc_if, s_target_bda, s_notify_char_handle);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "注册通知失败: 0x%x", err);
-            ble_c_fail_and_reconnect(NULL);
-        } else {
-            s_notify_registered = true;
-        }
+    if (!s_notify_char_handle || !s_write_char_handle) {
+        ble_c_fail_and_reconnect(!s_notify_char_handle ? "缺少 FFF1 Notify" : "无可写特征");
         return;
     }
-
-    /* 未配置 / 未找到通知特征：仍视为连接成功（仅可写，无通知） */
-    ble_c_on_connected();
+    if (esp_ble_gattc_register_for_notify(s_gattc_if, s_target_bda, s_notify_char_handle) != ESP_OK)
+        ble_c_fail_and_reconnect("注册通知调用失败");
 }
 
 /* ---------------------------------------------------------------------
  * GAP（扫描）回调（由 ble_gap 统一分发）
  * --------------------------------------------------------------------- */
-static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
+static void gap_event_locked(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
 {
     switch (event) {
     case ESP_GAP_BLE_SCAN_PARAM_SET_COMPLETE_EVT:
+        if (s_state != BLE_C_STATE_SETUP) break;
+        if (param->scan_param_cmpl.status != ESP_BT_STATUS_SUCCESS) {
+            ble_c_fail_and_reconnect("扫描参数设置失败");
+            break;
+        }
+        s_scan_ready = true;
+        s_state = BLE_C_STATE_IDLE;
         ble_c_start_scan();
         break;
 
     case ESP_GAP_BLE_SCAN_START_COMPLETE_EVT:
-        if (param->scan_start_cmpl.status != ESP_BT_STATUS_SUCCESS) {
+        if (s_state == BLE_C_STATE_SCANNING && param->scan_start_cmpl.status != ESP_BT_STATUS_SUCCESS) {
             ESP_LOGE(TAG, "扫描启动失败: 0x%x", param->scan_start_cmpl.status);
+            s_scan_ready = false;
+            ble_c_fail_and_reconnect(NULL);
         }
         break;
 
@@ -674,9 +745,11 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
         }
 
         char name[33];
-        if (!ble_c_scan_match(param, name, sizeof(name))) {
+        bool known = preferred(param->scan_rst.bda, param->scan_rst.ble_addr_type);
+        if (!known && s_have_peer && xTaskGetTickCount() - s_since < pdMS_TO_TICKS(2000))
             break;
-        }
+        if (!ble_c_scan_match(param, name, sizeof(name)) && !known) break;
+        ESP_LOGI(TAG, "选择设备：%s", known ? "历史地址" : "广播匹配");
 
         /* 命中目标：先暂存信息，停止扫描，等 SCAN_STOP_COMPLETE 事件后再发起连接 */
         memcpy(s_target_bda, param->scan_rst.bda, ESP_BD_ADDR_LEN);
@@ -685,8 +758,7 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
 
         s_pending_open = true;
         ble_c_set_state(BLE_C_STATE_CONNECTING);
-        xTimerStop(s_scan_timer, 0);
-        xTimerStart(s_conn_timer, 0);       /* 覆盖"停扫描→连接→服务发现→使能通知"全过程 */
+        deadline(BLE_CLIENT_CONNECT_TIMEOUT_MS);
 
         ESP_LOGI(TAG, "命中目标设备: 名称='%s' 地址=%02x:%02x:%02x:%02x:%02x:%02x "
                       "地址类型=%d RSSI=%d adv=%u rsp=%u evt=%d → 已停止扫描，等待停扫完成后连接",
@@ -712,13 +784,18 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
                           "对端可能也收不到 CONNECT_IND");
         }
 
-        esp_ble_gap_stop_scanning();
+        if (esp_ble_gap_stop_scanning() != ESP_OK)
+            ble_c_fail_and_reconnect("停止扫描调用失败");
         break;
     }
 
     case ESP_GAP_BLE_SCAN_STOP_COMPLETE_EVT:
         ESP_LOGI(TAG, "扫描已停止");
-        if (s_pending_open) {
+        if (s_pending_open && s_state == BLE_C_STATE_CONNECTING) {
+            if (param->scan_stop_cmpl.status != ESP_BT_STATUS_SUCCESS) {
+                ble_c_fail_and_reconnect("停止扫描失败");
+                break;
+            }
             s_pending_open = false;
             ble_c_open_target();            /* 扫描真正停稳后再建链 */
         }
@@ -732,26 +809,26 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
 /* ---------------------------------------------------------------------
  * GATT Client 回调
  * --------------------------------------------------------------------- */
-static void gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_if,
+static void gattc_event_locked(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_if,
                                 esp_ble_gattc_cb_param_t *param)
 {
     switch (event) {
     case ESP_GATTC_REG_EVT: {
         if (param->reg.status != ESP_GATT_OK) {
-            ESP_LOGE(TAG, "GATTC 应用注册失败: 0x%x", param->reg.status);
+            if (s_state == BLE_C_STATE_SETUP) ble_c_fail_and_reconnect("GATTC 注册失败");
             break;
         }
         s_gattc_if = gattc_if;
-        ESP_LOGI(TAG, "GATTC 应用注册成功, gattc_if=%d", s_gattc_if);
-        /* 设置扫描参数（完成事件里启动扫描） */
-        esp_err_t err = esp_ble_gap_set_scan_params(&s_scan_params);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "设置扫描参数失败: 0x%x", err);
+        if (s_state == BLE_C_STATE_SETUP) {
+            s_state = BLE_C_STATE_IDLE;
+            ble_c_start_scan();
         }
         break;
     }
 
     case ESP_GATTC_CONNECT_EVT: {
+        if (s_state != BLE_C_STATE_CONNECTING || s_pending_open ||
+            memcmp(param->connect.remote_bda, s_target_bda, ESP_BD_ADDR_LEN)) break;
         ESP_LOGI(TAG, "物理连接建立, conn_id=%d", param->connect.conn_id);
 #if BLE_CLIENT_MTU_REQUEST_ENABLE
         /* 与官方 gattc 例程一致：物理连接建立后立即发起 MTU 协商 */
@@ -764,19 +841,18 @@ static void gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_
     }
 
     case ESP_GATTC_OPEN_EVT: {
+        if (s_state != BLE_C_STATE_CONNECTING || s_pending_open || s_open ||
+            memcmp(param->open.remote_bda, s_target_bda, ESP_BD_ADDR_LEN)) {
+            if (param->open.status == ESP_GATT_OK && (!s_open || param->open.conn_id != s_conn_id))
+                esp_ble_gattc_close(gattc_if, param->open.conn_id);
+            break;
+        }
         if (param->open.status != ESP_GATT_OK) {
-            /* 过滤上一轮遗留的 OPEN 失败：此时我们可能已经进入新一轮扫描，
-             * 不能被它触发清理/换档（否则会打乱状态机）。 */
-            if (!ble_c_link_active()) {
-                ESP_LOGW(TAG, "忽略上一轮遗留的 OPEN 失败: 0x%x（当前状态=%d，可能已在新一轮扫描中）",
-                         param->open.status, (int)ble_c_state_get());
-                break;
-            }
-            ESP_LOGE(TAG, "GATT 打开失败: 0x%x（0x85=ESP_GATT_ERROR；链路未建立请看断开事件的 reason=0x3e）",
-                     param->open.status);
+            ESP_LOGW(TAG, "GATT OPEN 失败 0x%x", param->open.status);
             ble_c_fail_and_reconnect(NULL);
             break;
         }
+        s_open = true;
         s_conn_id = param->open.conn_id;
         ESP_LOGI(TAG, "GATT 连接已建立, conn_id=%d, mtu=%d", s_conn_id, param->open.mtu);
         break;
@@ -788,11 +864,14 @@ static void gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_
 
     case ESP_GATTC_REG_FOR_NOTIFY_EVT: {
         /* 与官方 gattc 例程一致：注册通知成功后，写该特征的 CCCD(0x2902) 使能通知 */
-        if (param->reg_for_notify.status != ESP_GATT_OK) {
+        if (s_state != BLE_C_STATE_CONNECTING || !s_open || !s_notify_char_handle ||
+            s_notify_registered) break;
+        if (param->reg_for_notify.handle != s_notify_char_handle || param->reg_for_notify.status != ESP_GATT_OK) {
             ESP_LOGE(TAG, "注册通知失败: 0x%x", param->reg_for_notify.status);
             ble_c_fail_and_reconnect(NULL);
             break;
         }
+        s_notify_registered = true;
         ESP_LOGI(TAG, "通知注册成功（handle=0x%04x），写 CCCD 使能通知...", param->reg_for_notify.handle);
 
         esp_bt_uuid_t cccd = {
@@ -824,6 +903,7 @@ static void gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_
     }
 
     case ESP_GATTC_DIS_SRVC_CMPL_EVT: {
+        if (s_state != BLE_C_STATE_CONNECTING || !s_open || param->dis_srvc_cmpl.conn_id != s_conn_id) break;
         if (param->dis_srvc_cmpl.status != ESP_GATT_OK) {
             ESP_LOGE(TAG, "服务发现失败: 0x%x", param->dis_srvc_cmpl.status);
             ble_c_fail_and_reconnect(NULL);
@@ -844,6 +924,7 @@ static void gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_
     }
 
     case ESP_GATTC_SEARCH_RES_EVT:
+        if (s_state != BLE_C_STATE_CONNECTING || !s_open || param->search_res.conn_id != s_conn_id) break;
         if (s_have_svc_uuid && !s_svc_found &&
             uuid_equal(&param->search_res.srvc_id.uuid, &s_svc_uuid)) {
             s_svc_start = param->search_res.start_handle;
@@ -854,17 +935,13 @@ static void gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_
         break;
 
     case ESP_GATTC_SEARCH_CMPL_EVT: {
+        if (s_state != BLE_C_STATE_CONNECTING || !s_open || param->search_cmpl.conn_id != s_conn_id) break;
         if (param->search_cmpl.status != ESP_GATT_OK) {
             ESP_LOGE(TAG, "搜索服务状态错误: 0x%x", param->search_cmpl.status);
             ble_c_fail_and_reconnect(NULL);
             break;
         }
-        if (!s_have_svc_uuid) {
-            /* 未配置服务 UUID：退化到全范围查询特征 */
-            s_svc_start = 0x0001;
-            s_svc_end = 0xFFFF;
-            ble_c_query_chars();
-        } else if (s_svc_found) {
+        if (s_svc_found) {
             ble_c_query_chars();
         } else {
             ESP_LOGE(TAG, "未找到目标服务 0x%04X", TARGET_SERVICE_UUID);
@@ -874,11 +951,21 @@ static void gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_
     }
 
     case ESP_GATTC_WRITE_DESCR_EVT: {
+        if (ble_c_state_get() != BLE_C_STATE_CONNECTING || !s_notify_registered ||
+            !s_open || !s_svc_found || !s_write_char_handle || !s_notify_char_handle ||
+            !s_cccd_handle || param->write.handle != s_cccd_handle ||
+            param->write.conn_id != s_conn_id) break;
         if (param->write.status != ESP_GATT_OK) {
             ESP_LOGE(TAG, "CCCD 写入失败: 0x%x", param->write.status);
             ble_c_fail_and_reconnect(NULL);
         } else {
+            static uint32_t session;
             ble_c_on_connected();
+            if (++session == 0) ++session;
+            atomic_store(&s_notify_session, session);
+            heartbeat();
+            ping();
+            ESP_LOGI(TAG, "Notify 已订阅，会话=%u，HB 周期 2000 ms", (unsigned)session);
         }
         break;
     }
@@ -897,101 +984,101 @@ static void gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_
 
     case ESP_GATTC_NOTIFY_EVT:
         /* 收到对端通知 / 指示数据，转发给上层回调 */
-        if (s_rx_cb) {
+        if (s_rx_cb && ble_client_notify_session() && param->notify.conn_id == s_conn_id &&
+            param->notify.handle == s_notify_char_handle) {
             s_rx_cb(param->notify.value, param->notify.value_len);
         }
         break;
 
     case ESP_GATTC_CONGEST_EVT:
+        if (!s_open || param->congest.conn_id != s_conn_id) break;
         s_congested = param->congest.congested;
         ESP_LOGI(TAG, "链路%s", s_congested ? "拥塞（暂停发送）" : "拥塞解除");
         break;
 
     case ESP_GATTC_CLOSE_EVT:
-        ESP_LOGI(TAG, "GATT 虚拟连接关闭, reason=0x%x", param->close.reason);
-        break;
-
-    case ESP_GATTC_DISCONNECT_EVT: {
-        /* 只处理"本轮建链/已连接"期间的断开事件。
-         * 栈在放弃一次建链后会延迟上报 DISCONNECT(rsn=0x100 CONN_CANCEL)，
-         * 若此时我们已进入新一轮扫描，处理它会把状态机重置为 IDLE，导致：
-         *   · 扫描器其实还在跑，但状态机以为没在扫 → "BTM_BleScan scan already active / 扫描启动失败"；
-         *   · 误当作失败去换连接参档。 */
-        if (!ble_c_link_active()) {
-            ESP_LOGW(TAG, "忽略上一轮遗留的断开事件: reason=0x%02x（当前状态=%d，可能已在新一轮扫描中）",
-                     param->disconnect.reason, (int)ble_c_state_get());
-            break;
-        }
-        ESP_LOGW(TAG, "连接断开, reason=0x%02x（0x3e=链路未建立，0x08=超时，0x13=对端主动断开，"
-                      "0x16=本机断开，0x100=本机取消建链）",
-                 param->disconnect.reason);
-        ble_c_reset_link();
-        if (s_auto_reconnect) {
-            ble_c_schedule_reconnect();
-        } else {
-            ESP_LOGI(TAG, "自动重连已关闭（手动断开）");
+        if (s_open && param->close.conn_id == s_conn_id &&
+            !memcmp(param->close.remote_bda, s_target_bda, ESP_BD_ADDR_LEN)) {
+            ESP_LOGW(TAG, "GATT 关闭 reason=0x%x", param->close.reason);
+            s_open = false;
+            ble_c_fail_and_reconnect(NULL);
         }
         break;
-    }
-
+    case ESP_GATTC_DISCONNECT_EVT:
+        if (!ble_c_link_active() || s_pending_open ||
+            memcmp(param->disconnect.remote_bda, s_target_bda, ESP_BD_ADDR_LEN) ||
+            (s_open && param->disconnect.conn_id != s_conn_id)) break;
+        ESP_LOGW(TAG, "手表断开 reason=0x%x", param->disconnect.reason);
+        s_open = false;
+        ble_c_fail_and_reconnect(NULL);
+        break;
     default:
         break;
     }
 }
 
-/* ---------------------------------------------------------------------
- * 定时器回调
- * --------------------------------------------------------------------- */
-static void scan_timer_cb(TimerHandle_t t)
+static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
 {
-    if (ble_c_state_get() != BLE_C_STATE_SCANNING) {
-        return;
-    }
-    ESP_LOGW(TAG, "扫描超时(%d ms)，未找到目标设备", BLE_CLIENT_SCAN_TIMEOUT_MS);
-    esp_ble_gap_stop_scanning();
-    ble_c_reset_link();
-    ble_c_schedule_reconnect();
+    xSemaphoreTakeRecursive(s_state_mtx, portMAX_DELAY);
+    gap_event_locked(event, param);
+    xSemaphoreGiveRecursive(s_state_mtx);
 }
 
-static void conn_timer_cb(TimerHandle_t t)
+static void gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t iface,
+                                esp_ble_gattc_cb_param_t *param)
 {
-    if (ble_c_state_get() != BLE_C_STATE_CONNECTING) {
-        return;
-    }
-    ESP_LOGW(TAG, "连接/服务发现超时(%d ms)，清理并重连", BLE_CLIENT_CONNECT_TIMEOUT_MS);
-    ble_c_fail_and_reconnect(NULL);
+    xSemaphoreTakeRecursive(s_state_mtx, portMAX_DELAY);
+    gattc_event_locked(event, iface, param);
+    xSemaphoreGiveRecursive(s_state_mtx);
 }
 
-static void reconnect_timer_cb(TimerHandle_t t)
+static void supervise(TimerHandle_t timer)
 {
-    s_reconnect_scheduled = false;
-    if (ble_c_state_get() == BLE_C_STATE_IDLE && s_auto_reconnect) {
-        ble_c_start_scan();
+    (void)timer;
+    // 定时器服务不等待 BTC 回调，忙时下个节拍再检查。
+    if (xSemaphoreTakeRecursive(s_state_mtx, 0) != pdTRUE) return;
+    TickType_t now = xTaskGetTickCount();
+    if (s_auto_reconnect && now - s_since >= s_limit) {
+        switch (s_state) {
+        case BLE_C_STATE_IDLE:
+            if (s_reconnect_scheduled) {
+                s_reconnect_scheduled = false;
+                ble_c_start_scan();
+            }
+            break;
+        case BLE_C_STATE_SETUP: ble_c_fail_and_reconnect("BLE 初始化超时"); break;
+        case BLE_C_STATE_SCANNING: ble_c_fail_and_reconnect("扫描超时"); break;
+        case BLE_C_STATE_CONNECTING: ble_c_fail_and_reconnect("建链/发现/订阅超时"); break;
+        case BLE_C_STATE_CONNECTED:
+            if (s_pending_ping) {
+                ++s_misses;
+                ESP_LOGW(TAG, "PING %u 未回显 %u/3", (unsigned)s_pending_ping, s_misses);
+                if (s_misses >= 3) {
+                    ble_c_fail_and_reconnect("双向通信检查失败");
+                    break;
+                }
+            }
+            heartbeat();
+            if (s_pending_ping || now - s_last_ping >= pdMS_TO_TICKS(10000)) ping();
+            break;
+        }
     }
+    xSemaphoreGiveRecursive(s_state_mtx);
 }
 
-/* ---------------------------------------------------------------------
- * 对外接口实现
- * --------------------------------------------------------------------- */
 void ble_client_init(void)
 {
     ESP_LOGI(TAG, "初始化 BLE GATT Client");
 
-    s_state_mtx = xSemaphoreCreateMutex();
+    s_state_mtx = xSemaphoreCreateRecursiveMutex();
+    configASSERT(s_state_mtx);
+    peer_store(false);
 
     /* GATT 公共配置：本机 MTU（客户端/服务端共用；不主动发起协商） */
     esp_err_t ret = esp_ble_gatt_set_local_mtu(BLE_CLIENT_LOCAL_MTU);
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "设置本地 MTU 失败: 0x%x", ret);
     }
-
-    /* 创建一次性定时器 */
-    s_scan_timer = xTimerCreate("ble_scan", pdMS_TO_TICKS(BLE_CLIENT_SCAN_TIMEOUT_MS),
-                                pdFALSE, NULL, scan_timer_cb);
-    s_conn_timer = xTimerCreate("ble_conn", pdMS_TO_TICKS(BLE_CLIENT_CONNECT_TIMEOUT_MS),
-                                pdFALSE, NULL, conn_timer_cb);
-    s_reconnect_timer = xTimerCreate("ble_reconn", pdMS_TO_TICKS(BLE_CLIENT_RECONNECT_DELAY_MIN_MS),
-                                     pdFALSE, NULL, reconnect_timer_cb);
 
     /* 构造 16 位目标 UUID（宏为 0 则跳过对应过滤 / 查询） */
     if (TARGET_SERVICE_UUID != 0) {
@@ -1022,29 +1109,15 @@ void ble_client_init(void)
     }
 
     /* GAP 事件统一由 ble_gap 分发（协议栈只保存一个 GAP 回调，避免被别的模块顶掉） */
-    ret = ble_gap_add_handler(gap_event_handler);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "GAP 处理函数注册失败: 0x%x", ret);
+    TimerHandle_t timer = xTimerCreate("watch_ble", pdMS_TO_TICKS(100), pdTRUE, NULL, supervise);
+    if (!timer || xTimerStart(timer, portMAX_DELAY) != pdPASS) {
+        ESP_LOGE(TAG, "BLE 监督定时器启动失败");
         return;
     }
-
-    ret = esp_ble_gattc_register_callback(gattc_event_handler);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "GATTC 回调注册失败: 0x%x", ret);
-        return;
-    }
-    /* 应用注册成功后（ESP_GATTC_REG_EVT）再启动扫描 */
-    ret = esp_ble_gattc_app_register(BLE_CLIENT_APP_ID);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "GATTC 应用注册失败: 0x%x", ret);
-        return;
-    }
-
-    s_auto_reconnect = true;
-    ESP_LOGI(TAG, "初始化完成，等待应用注册事件");
+    ble_client_connect();
 }
 
-int ble_client_send(uint8_t *data, uint16_t len)
+static int send_locked(uint8_t *data, uint16_t len)
 {
     if (data == NULL || len == 0) {
         return -1;
@@ -1058,14 +1131,19 @@ int ble_client_send(uint8_t *data, uint16_t len)
     if (s_congested) {
         return -4;
     }
-#if BLE_CLIENT_WRITE_WITH_RSP
-    const esp_gatt_write_type_t wtype = ESP_GATT_WRITE_TYPE_RSP;
-#else
-    const esp_gatt_write_type_t wtype = ESP_GATT_WRITE_TYPE_NO_RSP;
-#endif
+    esp_gatt_write_type_t wtype = s_write_rsp ? ESP_GATT_WRITE_TYPE_RSP : ESP_GATT_WRITE_TYPE_NO_RSP;
     esp_err_t err = esp_ble_gattc_write_char(s_gattc_if, s_conn_id, s_write_char_handle,
                                              len, data, wtype, ESP_GATT_AUTH_REQ_NONE);
     return (err == ESP_OK) ? 0 : (int)err;
+}
+
+int ble_client_send(uint8_t *data, uint16_t len)
+{
+    if (!s_state_mtx) return -2;
+    xSemaphoreTakeRecursive(s_state_mtx, portMAX_DELAY);
+    int rc = send_locked(data, len);
+    xSemaphoreGiveRecursive(s_state_mtx);
+    return rc;
 }
 
 void ble_client_set_rx_cb(void (*cb)(uint8_t *data, uint16_t len))
@@ -1092,38 +1170,20 @@ const char *ble_client_get_peer_name(void)
 
 void ble_client_connect(void)
 {
+    xSemaphoreTakeRecursive(s_state_mtx, portMAX_DELAY);
     s_auto_reconnect = true;
-    s_fail_count = 0;
     s_reconnect_scheduled = false;
-    if (ble_c_state_get() == BLE_C_STATE_IDLE) {
-        ble_c_start_scan();
-    } else {
-        ESP_LOGI(TAG, "已在连接流程中或已连接");
-    }
+    ble_c_start_scan();
+    xSemaphoreGiveRecursive(s_state_mtx);
 }
 
 void ble_client_disconnect(void)
 {
+    xSemaphoreTakeRecursive(s_state_mtx, portMAX_DELAY);
     s_auto_reconnect = false;
     s_reconnect_scheduled = false;
-    xTimerStop(s_scan_timer, 0);
-    xTimerStop(s_conn_timer, 0);
-    xTimerStop(s_reconnect_timer, 0);
-    /* 只在真的在扫描时停：扫描本就没跑时调用它会得到栈内两条错误日志
-     * （"BTM_BleScan scan not active" + "bta_dm_ble_scan stop scan failed, status=0x6"）。
-     * 整机休眠每轮都会走到这里，白白刷两行 E/W 出来。 */
-    if (ble_c_state_get() == BLE_C_STATE_SCANNING) {
-        esp_ble_gap_stop_scanning();
-    }
-
-    uint16_t cid = s_conn_id;
-    if (cid != 0 && s_gattc_if != ESP_GATT_IF_NONE) {
-        ESP_LOGI(TAG, "手动断开连接");
-        esp_ble_gattc_close(s_gattc_if, cid);   /* 后续 DISCONNECT_EVT 会做清理 */
-    } else {
-        ble_c_reset_link();
-        ESP_LOGI(TAG, "手动断开完成（当前无连接）");
-    }
+    ble_c_fail_and_reconnect("主动关闭 BLE，暂停重连");
+    xSemaphoreGiveRecursive(s_state_mtx);
 }
 
 /* ---------------------------------------------------------------------
@@ -1140,12 +1200,15 @@ void ble_client_suspend_for_sleep(void)
 
     ESP_LOGI(TAG, "整机休眠：停止 BLE 主机链路（当前状态=%u）", (unsigned)was);
 
-    ble_client_disconnect();        /* 停扫描/断链路/关闭自动重连（三个定时器一并停掉） */
+    ble_client_disconnect();        /* 停扫描/断链路/关闭自动重连 */
     if (was != BLE_CLIENT_STATE_DISCONNECTED) {
         /* 给 CLOSE/DISCONNECT 事件一点时间落地，避免"带着连接"去关协议栈 */
         vTaskDelay(pdMS_TO_TICKS(50));
     }
 
+    xSemaphoreTakeRecursive(s_state_mtx, portMAX_DELAY);
+    s_callbacks_ready = false;
+    s_scan_ready = false;
     if (s_gattc_if != ESP_GATT_IF_NONE) {
         esp_err_t err = esp_ble_gattc_app_unregister(s_gattc_if);
         ESP_LOGI(TAG, "整机休眠：注销 GATTC 应用(if=%d) → %s",
@@ -1155,37 +1218,10 @@ void ble_client_suspend_for_sleep(void)
         ESP_LOGW(TAG, "整机休眠：GATTC 应用本来就没注册（if=NONE）");
     }
 
-    ble_c_reset_link();             /* 状态复位 + 停表：唤醒后从干净的 IDLE 开始 */
-    s_auto_reconnect = false;       /* 休眠期间绝不允许自动重连（否则会拉高功耗/唤醒失败） */
+    xSemaphoreGiveRecursive(s_state_mtx);
 }
 
 void ble_client_resume_after_sleep(void)
 {
-    s_auto_reconnect = true;
-    s_fail_count = 0;
-    s_reconnect_scheduled = false;
-
-    if (s_gattc_if != ESP_GATT_IF_NONE) {
-        /* 少见但可能：Bluedroid disable→enable 之后应用注册仍被保留 → 直接恢复扫描 */
-        ESP_LOGI(TAG, "整机唤醒：GATTC 应用仍有效(if=%d) → 直接恢复扫描/重连", (int)s_gattc_if);
-        ble_client_connect();
-        return;
-    }
-
-    ESP_LOGI(TAG, "整机唤醒：重新注册 GATTC 应用并恢复扫描");
-
-    /* 回调是覆盖式赋值，重复注册同一个函数安全 */
-    esp_err_t err = esp_ble_gattc_register_callback(gattc_event_handler);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "GATTC 回调重新注册失败: 0x%x", err);
-    }
-
-    err = esp_ble_gattc_app_register(BLE_CLIENT_APP_ID);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "GATTC 应用重新注册失败: 0x%x（本次唤醒后 BLE 可能不可用；"
-                      "再操作一次屏幕命令会重试唤醒流程）", err);
-        return;
-    }
-    /* 成功后：ESP_GATTC_REG_EVT → esp_ble_gap_set_scan_params()
-     *          → ESP_GAP_BLE_SCAN_PARAM_SET_COMPLETE_EVT → ble_c_start_scan() */
+    ble_client_connect();
 }

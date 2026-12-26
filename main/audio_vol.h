@@ -115,7 +115,6 @@ uint8_t audio_vol_get_remote(void);
  * @brief 读取当前线性增益(Q15)，32768 = 0dB
  */
 uint32_t audio_vol_get_gain_q15(void);
-uint32_t audio_vol_prompt_gain_q15(void);
 
 /**
  * @brief 读取当前总衰减(dB)，负值
@@ -136,7 +135,7 @@ void audio_apply_gain_i16(int16_t *pcm, size_t samples);
 /**
  * @brief 设置"减弱系数"（千分比，1000 = 不减弱）
  *
- * @param permille 0~1000；用于手表睡眠标志联动（SLEEP=1 时逐级降到 100 = 10%）
+ * @param permille 0~1000；睡眠联动的目标值由 HEALTH_DIM_FLOOR_PERMILLE 指定
  *
  * @note 该系数乘在 TRIM / 本机音量 / 手机音量之外，**不改变用户设置的音量值**，
  *       因此串口屏音量条显示的仍是用户值；0 视为数字静音。
