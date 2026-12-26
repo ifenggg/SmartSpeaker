@@ -111,6 +111,8 @@ bool S3AudioLink::Initialize(SmartSpeakerAudioCodec* codec, const S3AudioLinkCon
 }
 
 bool S3AudioLink::RequestOwnership() {
+    if (cancelling_.load())
+        return false;
     if (!initialized_.load()) {
         ESP_LOGW(TAG, "[S3通信] 链路尚未初始化，忽略音频控制权请求");
         return false;
@@ -145,6 +147,8 @@ bool S3AudioLink::RequestOwnership() {
 }
 
 void S3AudioLink::OnAudioOutputRequested() {
+    if (cancelling_.load())
+        return;
 #if CONFIG_SMART_SPEAKER_AUTO_REQUEST_AUDIO
     return_late_grant_.store(false);
     audio_requested_.store(true);
@@ -240,7 +244,8 @@ void S3AudioLink::Task() {
                                  static_cast<int>(sizeof(line) - 1));
                     } else if (line_length > 0) {
                         line[line_length] = '\0';
-                        ESP_LOGI(TAG, "[S3通信] 收到 <- %s", line);
+                        if (strncmp(line, "GAIN:", 5) != 0)
+                            ESP_LOGI(TAG, "[S3通信] 收到 <- %s", line);
                         ProcessLine(line);
                     }
                     line_length = 0;
@@ -269,6 +274,8 @@ void S3AudioLink::Task() {
 }
 
 void S3AudioLink::HandleRequestCommand() {
+    if (cancelling_.load())
+        return;
     const State state = state_.load();
     if (state == State::Active && owner_.load() == Owner::S3) {
         ESP_LOGI(TAG, "[S3通信] S3 已是当前音源，忽略重复请求");
@@ -449,7 +456,32 @@ void S3AudioLink::ProcessLine(char* line) {
     }
 
     char seq[32];
-    if (strncmp(line, "PREPARE:S3,", 11) == 0) {
+    if (strncmp(line, "GAIN:", 5) == 0) {
+        const char* digits = line + 5;
+        if (!*digits || strlen(digits) > 5 || strspn(digits, "0123456789") != strlen(digits))
+            return;
+        const int gain = atoi(digits);
+        if (gain <= 32768)
+            codec_->SetSharedGain(gain);
+    } else if (strncmp(line, "SLEEP:S3,", 9) == 0) {
+        if (!ParseSeqToken(line + 9, seq, sizeof(seq)))
+            return;
+        cancelling_.store(true);
+        codec_->SetTransportAllowed(false);
+        audio_requested_.store(false);
+        request_pending_.store(false);
+        return_late_grant_.store(false);
+        xQueueReset(command_queue_);
+        HandleStop(seq);
+        Application::GetInstance().Schedule([this] {
+            auto& app = Application::GetInstance();
+            if (app.GetDeviceState() == kDeviceStateSpeaking)
+                app.AbortSpeaking(kAbortReasonNone);
+            app.GetAudioService().ResetDecoder();
+            app.FinishVoiceControl();
+            cancelling_.store(false);
+        });
+    } else if (strncmp(line, "PREPARE:S3,", 11) == 0) {
         if (ParseSeqToken(line + 11, seq, sizeof(seq))) {
             HandlePrepare(seq);
         } else {

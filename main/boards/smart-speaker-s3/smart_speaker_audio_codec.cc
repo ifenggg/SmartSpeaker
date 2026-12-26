@@ -18,15 +18,10 @@
 extern const uint8_t speaker_ok_start[] asm("_binary_speaker_ok_pcm_start");
 extern const uint8_t speaker_ok_end[] asm("_binary_speaker_ok_pcm_end");
 
-namespace {
-int GainQ16(int percent) {
-    // Same fixed headroom and local range as WROOM audio_vol.h.
-    if (percent == 0)
-        return 0;
-    const float db = -24.0f - 32.0f * (1.0f - percent / 100.0f);
-    return static_cast<int>(std::lround(65536.0f * std::pow(10.0f, db / 20.0f)));
+void SmartSpeakerAudioCodec::SetSharedGain(int q15) {
+    shared_gain_.store(q15);
+    gain_at_ms_.store(static_cast<uint32_t>(esp_timer_get_time() / 1000));
 }
-}  // namespace
 
 static const char* TAG = "S3Audio";
 
@@ -90,7 +85,6 @@ void SmartSpeakerAudioCodec::Start() {
     AudioCodec::Start();
     // The previous square-law output_volume is not calibrated for this curve.
     output_volume_ = std::clamp<int>(Settings("audio").GetInt("s3_trim_vol", 50), 0, 100);
-    gain_q16_.store(GainQ16(output_volume_));
     ESP_LOGI(TAG,
              "[S3音频] 音频编解码器已启动：AI TTS 将经 PCM5102 输出，"
              "当前输出音量=%d",
@@ -99,7 +93,6 @@ void SmartSpeakerAudioCodec::Start() {
 
 void SmartSpeakerAudioCodec::SetOutputVolume(int volume) {
     output_volume_ = std::clamp(volume, 0, 100);
-    gain_q16_.store(GainQ16(output_volume_));
     Settings("audio", true).SetInt("s3_trim_vol", output_volume_);
     ESP_LOGI(TAG, "S3 volume=%d%%", output_volume_);
 }
@@ -256,10 +249,13 @@ int SmartSpeakerAudioCodec::Write(const int16_t* data, int samples) {
     constexpr int kBytesPerInputSample = 2 * sizeof(int16_t);  // L + R
     tx_buffer_.resize(static_cast<size_t>(samples) * 2);
 
-    const int64_t volume_factor = gain_q16_.load();
+    // WROOM owns the complete gain, including remote volume and sleep fade.
+    // Fail silent if the UART stops updating, even during active TTS.
+    const uint32_t age = static_cast<uint32_t>(esp_timer_get_time() / 1000) - gain_at_ms_.load();
+    const int64_t volume_factor = age < 1500 ? shared_gain_.load() : 0;
 
     for (int i = 0; i < samples; ++i) {
-        int64_t value = static_cast<int64_t>(data[i]) * volume_factor / 65536;
+        int64_t value = (static_cast<int64_t>(data[i]) * volume_factor + 16384) >> 15;
         if (value > INT16_MAX) {
             value = INT16_MAX;
         } else if (value < INT16_MIN) {

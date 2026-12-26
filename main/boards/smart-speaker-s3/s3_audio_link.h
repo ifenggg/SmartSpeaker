@@ -149,6 +149,7 @@ private:
     bool warned_no_owner_ = false;
     std::atomic<bool> release_requested_{false};
     std::atomic<bool> request_pending_{false};
+    std::atomic<bool> cancelling_{false};
     std::atomic<bool> audio_requested_{false};
     std::atomic<bool> return_late_grant_{false};
 };

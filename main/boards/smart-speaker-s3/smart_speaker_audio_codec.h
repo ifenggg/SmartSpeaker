@@ -29,6 +29,7 @@ public:
 
     void Start() override;
     void SetOutputVolume(int volume) override;
+    void SetSharedGain(int q15);
     void PlayConfirmation();
 
     /**
@@ -48,7 +49,8 @@ protected:
     void EnableOutput(bool enable) override;
 
 private:
-    std::atomic<int> gain_q16_{0};
+    std::atomic<int> shared_gain_{0};
+    std::atomic<uint32_t> gain_at_ms_{0};
     void CreateTxChannel();
     void CreateRxChannel();
 
